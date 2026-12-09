@@ -9,7 +9,7 @@ import sounddevice as sd
 
 from piper import PiperVoice
 
-from config import TTS_MODEL, TTS_CONFIG
+from config import NAME, TTS_MODEL, TTS_CONFIG
 
 # Seconds of audio the sound card / PulseAudio keeps buffered.
 OUTPUT_LATENCY = 0.3
@@ -21,7 +21,7 @@ BLUETOOTH_DELAY = 0.15
 
 class AudioPlayer:
     """
-    One output stream that stays open for FRIDAY's whole run and
+    One output stream that stays open for JARVIS's whole run and
     plays silence when there is nothing to say.
 
     The speaker is Bluetooth (via PulseAudio). PulseAudio suspends
@@ -149,7 +149,7 @@ class AudioPlayer:
 
 def load_voice():
 
-    print("[FRIDAY] Loading Piper...")
+    print(f"[{NAME}] Loading Piper...")
 
     voice = PiperVoice.load(
         TTS_MODEL,
@@ -161,7 +161,7 @@ def load_voice():
     for _ in voice.synthesize("Hello."):
         pass
 
-    print(f"[FRIDAY] Piper ready ({TTS_MODEL}).")
+    print(f"[{NAME}] Piper ready ({TTS_MODEL}).")
 
     return voice
 
@@ -184,7 +184,7 @@ class TTSEngine:
             self.player.start()
         except Exception as e:
             # Retried on the next reply.
-            print("[FRIDAY] Could not open audio output:", e)
+            print(f"[{NAME}] Could not open audio output:", e)
 
         self.queue = Queue()
 
@@ -205,7 +205,7 @@ class TTSEngine:
         done = Event()
 
         if not self.thread.is_alive():
-            print("[FRIDAY] TTS worker is not running.")
+            print(f"[{NAME}] TTS worker is not running.")
             return
 
         self.queue.put((text, done))
@@ -215,7 +215,7 @@ class TTSEngine:
         while not done.wait(timeout=0.5):
 
             if not self.thread.is_alive():
-                print("[FRIDAY] TTS worker is not running.")
+                print(f"[{NAME}] TTS worker is not running.")
                 return
 
     def play_stream(self, text):
@@ -252,14 +252,14 @@ class TTSEngine:
 
             # The sound card and Bluetooth still hold the last part,
             # so wait for it to be heard before returning (otherwise
-            # the mic can pick up FRIDAY's own voice).
+            # the mic can pick up JARVIS's own voice).
             time.sleep(player.stream.latency + BLUETOOTH_DELAY)
 
             gaps = player.take_gaps()
 
             if gaps:
                 print(
-                    f"[FRIDAY] TTS: audio ran out {gaps} "
+                    f"[{NAME}] TTS: audio ran out {gaps} "
                     f"time(s) while speaking."
                 )
 
@@ -290,7 +290,7 @@ class TTSEngine:
 
             except Exception as e:
 
-                print("[FRIDAY] TTS error:", e)
+                print(f"[{NAME}] TTS error:", e)
 
             finally:
 
@@ -317,4 +317,4 @@ class TTSEngine:
 
         self.player.close()
 
-        print("[FRIDAY] TTS worker stopped.")
+        print(f"[{NAME}] TTS worker stopped.")

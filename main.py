@@ -75,11 +75,11 @@ def start_up(res):
 
     res.stream = open_mic_stream(res.p, device_index)
 
-    print("[FRIDAY] Listening...")
+    print(f"[{NAME}] Listening...")
 
     warmup_ollama()
 
-    # Camera and YOLO pause while FRIDAY speaks so speech is
+    # Camera and YOLO pause while JARVIS speaks so speech is
     # generated in real time.
     res.tts = TTSEngine(voice, speaking_event=vision_pause_event)
 
@@ -90,7 +90,7 @@ def start_up(res):
 
     res.camera_thread.start()
 
-    # Without YOLO, FRIDAY keeps working and says detection
+    # Without YOLO, JARVIS keeps working and says detection
     # isn't available.
     if object_detection_ready:
 
@@ -104,7 +104,7 @@ def start_up(res):
 
 def cleanup(res):
 
-    print("\n[FRIDAY] Cleaning up resources...")
+    print(f"\n[{NAME}] Cleaning up resources...")
 
     # Stop object detection first: it reads camera frames.
     if res.object_thread is not None:
@@ -116,14 +116,14 @@ def cleanup(res):
 
                 if res.object_thread.is_alive():
                     print(
-                        "[FRIDAY] Warning: Object detection "
+                        f"[{NAME}] Warning: Object detection "
                         "thread has not stopped yet."
                     )
                 else:
-                    print("[FRIDAY] Object detection thread stopped.")
+                    print(f"[{NAME}] Object detection thread stopped.")
 
         except Exception as e:
-            print("[FRIDAY] Object detection cleanup error:", e)
+            print(f"[{NAME}] Object detection cleanup error:", e)
 
     # 1. Stop the camera thread.
     if res.camera_thread is not None:
@@ -135,14 +135,14 @@ def cleanup(res):
 
                 if res.camera_thread.is_alive():
                     print(
-                        "[FRIDAY] Warning: Camera thread "
+                        f"[{NAME}] Warning: Camera thread "
                         "has not stopped yet."
                     )
                 else:
-                    print("[FRIDAY] Camera thread stopped.")
+                    print(f"[{NAME}] Camera thread stopped.")
 
         except Exception as e:
-            print("[FRIDAY] Camera cleanup error:", e)
+            print(f"[{NAME}] Camera cleanup error:", e)
 
     if res.tts is not None:
 
@@ -150,13 +150,13 @@ def cleanup(res):
         try:
             res.tts.stop_playback()
         except Exception as e:
-            print("[FRIDAY] Audio playback cleanup:", e)
+            print(f"[{NAME}] Audio playback cleanup:", e)
 
         # 3. Stop the TTS worker.
         try:
             res.tts.shutdown()
         except Exception as e:
-            print("[FRIDAY] TTS cleanup:", e)
+            print(f"[{NAME}] TTS cleanup:", e)
 
     # 4. Close the microphone.
     if res.stream is not None:
@@ -166,18 +166,18 @@ def cleanup(res):
 
             res.stream.close()
 
-            print("[FRIDAY] Microphone closed.")
+            print(f"[{NAME}] Microphone closed.")
 
         except Exception as e:
-            print("[FRIDAY] Microphone cleanup error:", e)
+            print(f"[{NAME}] Microphone cleanup error:", e)
 
     # 5. Release PyAudio.
     if res.p is not None:
         try:
             res.p.terminate()
-            print("[FRIDAY] PyAudio released.")
+            print(f"[{NAME}] PyAudio released.")
         except Exception as e:
-            print("[FRIDAY] PyAudio cleanup error:", e)
+            print(f"[{NAME}] PyAudio cleanup error:", e)
 
     # 6. Turn off and close Arduino communication.
     if res.arduino is not None:
@@ -186,12 +186,12 @@ def cleanup(res):
                 res.arduino.set_mode("OFF")
                 res.arduino.close()
 
-            print("[FRIDAY] Arduino disconnected.")
+            print(f"[{NAME}] Arduino disconnected.")
 
         except Exception as e:
-            print("[FRIDAY] Arduino cleanup error:", e)
+            print(f"[{NAME}] Arduino cleanup error:", e)
 
-    print("[FRIDAY] Cleanup finished.")
+    print(f"[{NAME}] Cleanup finished.")
 
 
 def go_idle(arduino, mode):
@@ -212,7 +212,7 @@ def main(model, arduino, stream, tts):
 
     arduino.set_mode("SLEEP")
 
-    print("[FRIDAY] Main system started.")
+    print(f"[{NAME}] Main system started.")
 
     while True:
 
@@ -231,13 +231,13 @@ def main(model, arduino, stream, tts):
 
         arduino.set_mode("LISTEN")
 
-        print("\n[FRIDAY] Speaking detected...")
+        print(f"\n[{NAME}] Speaking detected...")
 
         audio_data = record_until_silence(stream)
 
         arduino.set_mode("THINK")
 
-        print("[FRIDAY] Processing...")
+        print(f"[{NAME}] Processing...")
 
         raw_input = transcribe(model, audio_data)
 
@@ -252,10 +252,10 @@ def main(model, arduino, stream, tts):
         print("[You]:", raw_input)
 
         # The wake word at the start, after an optional greeting:
-        # "friday ...", "hey friday ...", "ok friday ...".
+        # "jarvis ...", "hey jarvis ...", "ok jarvis ...".
         wake_heard, after_wake = split_wakeword(user_input)
 
-        # Whether FRIDAY is being spoken to right now. The broader
+        # Whether JARVIS is being spoken to right now. The broader
         # mode phrases ("stay awake", "go to sleep") only count then,
         # so background talk doesn't switch modes. The original
         # "always listen" / "be quiet" work without the wake word, as
@@ -326,7 +326,7 @@ def main(model, arduino, stream, tts):
                 continue
 
             print(
-                f"[FRIDAY] Registering face for "
+                f"[{NAME}] Registering face for "
                 f"{person_name}..."
             )
 
@@ -347,7 +347,7 @@ def main(model, arduino, stream, tts):
             else:
 
                 print(
-                    f"[FRIDAY] Registration failed: "
+                    f"[{NAME}] Registration failed: "
                     f"{result_message}"
                 )
 
@@ -374,7 +374,7 @@ def main(model, arduino, stream, tts):
             waiting_for_command = False
 
             print(
-                f"[FRIDAY] Quiet mode enabled, "
+                f"[{NAME}] Quiet mode enabled, "
                 f"{CALLNAME}."
             )
 
@@ -393,7 +393,7 @@ def main(model, arduino, stream, tts):
             mode = "ALWAYS"
 
             print(
-                f"[FRIDAY] Always listening mode enabled, "
+                f"[{NAME}] Always listening mode enabled, "
                 f"{CALLNAME}."
             )
 
@@ -418,7 +418,7 @@ def main(model, arduino, stream, tts):
 
                 if wake_heard and not after_wake:
 
-                    print(f"[FRIDAY]: Yes, {CALLNAME}?")
+                    print(f"[{NAME}]: Yes, {CALLNAME}?")
 
                     arduino.set_mode("TALK")
 
@@ -444,7 +444,7 @@ def main(model, arduino, stream, tts):
 
         elif wake_heard:
 
-            # "friday, what time is it" in always-listen mode.
+            # "jarvis, what time is it" in always-listen mode.
             user_input = after_wake
 
         print("[You said]:", user_input)
@@ -466,7 +466,7 @@ def main(model, arduino, stream, tts):
             # Wait for the goodbye message to finish playing.
             tts.speak(reply)
 
-            print("[FRIDAY] Goodbye message finished.")
+            print(f"[{NAME}] Goodbye message finished.")
 
             arduino.set_mode("OFF")
 
@@ -501,13 +501,13 @@ if __name__ == "__main__":
         main(res.model, res.arduino, res.stream, res.tts)
 
     except KeyboardInterrupt:
-        print("\n[FRIDAY] Interrupted by user.")
+        print(f"\n[{NAME}] Interrupted by user.")
 
     except Exception as e:
-        print(f"\n[FRIDAY] Unexpected error: {e}")
+        print(f"\n[{NAME}] Unexpected error: {e}")
         raise
 
     finally:
         cleanup(res)
 
-        print("[FRIDAY] Shutdown complete.")
+        print(f"[{NAME}] Shutdown complete.")

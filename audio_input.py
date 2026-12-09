@@ -7,6 +7,7 @@ import whisper
 from scipy.signal import resample_poly
 
 from config import (
+    NAME,
     RATE,
     TARGET_RATE,
     CHUNK_SIZE,
@@ -20,7 +21,7 @@ from config import (
 
 def load_whisper():
 
-    print("[FRIDAY] Loading Whisper...")
+    print(f"[{NAME}] Loading Whisper...")
 
     return whisper.load_model(
         WHISPER_MODEL,
@@ -42,7 +43,7 @@ def find_mic(p):
 
             if target.lower() in name.lower():
 
-                print(f"[FRIDAY] Using microphone: {name}")
+                print(f"[{NAME}] Using microphone: {name}")
 
                 return i
 
@@ -109,7 +110,7 @@ def record_until_silence(stream):
             break
 
         if len(frames) >= max_chunks:
-            print("[FRIDAY] Maximum recording length reached.")
+            print(f"[{NAME}] Maximum recording length reached.")
             break
 
     return b"".join(frames)

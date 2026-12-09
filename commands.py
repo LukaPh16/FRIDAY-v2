@@ -1,7 +1,7 @@
 import datetime
 
 from camera import get_face_count, get_face_results
-from config import CALLNAME
+from config import NAME, CALLNAME
 from intent import detect_intent
 from memory import remember_fact, recall_fact
 from objects import describe_scene
@@ -159,7 +159,7 @@ def route_command(user_input):
         ), True
 
     if intent is not None:
-        print(f"[FRIDAY] Understood as: {intent}")
+        print(f"[{NAME}] Understood as: {intent}")
 
     if intent == "time":
         return tell_time(time_kind), False

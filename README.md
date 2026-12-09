@@ -1,12 +1,12 @@
-# FRIDAY v2
+# JARVIS (formerly FRIDAY v2)
 
-A voice assistant I'm building on an NVIDIA Jetson, loosely based on FRIDAY from Iron Man. Everything runs locally: speech recognition, the LLM, text to speech, face recognition and object detection. No cloud APIs.
+A voice assistant I'm building on an NVIDIA Jetson, loosely based on JARVIS from Iron Man. It was originally called FRIDAY and has been renamed to JARVIS; the repo and project folder still use the old FRIDAY-v2 name. Everything runs locally: speech recognition, the LLM, text to speech, face recognition and object detection. No cloud APIs.
 
 Still a work in progress, so expect things to change.
 
 ## What it can do
 
-- Listens for the wake word "Friday", or always listens if you tell it to
+- Listens for the wake word "Jarvis", or always listens if you tell it to
 - Answers questions with a small local LLM (qwen2.5:0.5b through Ollama)
 - Talks back with Piper, voice "amy"
 - Learns faces by voice and recognizes people later
@@ -25,7 +25,7 @@ Still a work in progress, so expect things to change.
 
 ## Commands
 
-By default it only reacts after you say "Friday". You can say "Friday" (or "hey Friday") and wait for "Yes, sir?", or say it all at once: "Friday, what time is it".
+By default it only reacts after you say "Jarvis". You can say "Jarvis" (or "hey Jarvis") and wait for "Yes, sir?", or say it all at once: "Jarvis, what time is it".
 
 You don't have to use exact wording. The examples below are just examples, and other phrasings with the same meaning work too ("got the time?", "what can you spot over there", "how many folks are here", "who's that standing there"). `intent.py` works out what you mean from the words you use. When a sentence is borderline (e.g. "what is this"), it asks qwen to decide between the likely commands and normal conversation.
 
@@ -40,9 +40,9 @@ You don't have to use exact wording. The examples below are just examples, and o
 | who is this / do you know who that is / do you recognize me | says who it sees |
 | how many people do you see / how many people are here | counts faces |
 | what do you see / what's in front of you / look around | describes people and objects in front of it |
-| goodbye / bye Friday / shut down | shuts down |
+| goodbye / bye Jarvis / shut down | shuts down |
 
-Only "always listen" and "be quiet" work without the wake word in wake word mode. The other mode phrases need "Friday" first, so background talk doesn't switch modes.
+Only "always listen" and "be quiet" work without the wake word in wake word mode. The other mode phrases need "Jarvis" first, so background talk doesn't switch modes.
 
 Anything else goes to the LLM. It sees the last few exchanges and your saved facts, so follow-up questions work ("who wrote Harry Potter?" then "when was she born?").
 
@@ -104,7 +104,7 @@ venv/bin/python main.py
 
 Ctrl+C or "goodbye" to stop. memory.json and faces.json get created on their own.
 
-Settings like the wake word, what it calls you, mic name and sensitivity, and the Arduino port are all in config.py.
+Settings like the assistant's name, the wake word, what it calls you, mic name and sensitivity, and the Arduino port are all in config.py.
 
 ## Files
 
@@ -126,7 +126,7 @@ Settings like the wake word, what it calls you, mic name and sensitivity, and th
 
 - Conversation memory for the LLM
 - Longer replies (they get cut off right now)
-- More flexible wake word, like "Hey Friday"
+- More flexible wake word, like "Hey Jarvis"
 - Better name handling when saving faces
 - requirements.txt
 - Upload the Arduino code

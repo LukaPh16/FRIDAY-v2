@@ -150,7 +150,7 @@ STOPWORDS = {
 
 OWNER_WORDS = {"my", "your", "his", "her", "our", "their"}
 
-# Questions that are clearly about something the user told FRIDAY
+# Questions that are clearly about something the user told JARVIS
 # earlier, so "I don't know" is the right answer if nothing matches.
 EXPLICIT_RECALL = [
     r"^recall\b",

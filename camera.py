@@ -5,6 +5,8 @@ import threading
 import numpy as np
 import time
 
+from config import NAME
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 DETECTOR_MODEL = os.path.join(
@@ -50,7 +52,7 @@ state_lock = threading.Lock()
 # Signals the camera thread to stop.
 camera_stop_event = threading.Event()
 
-# Set while FRIDAY is speaking. Face and object detection pause so
+# Set while JARVIS is speaking. Face and object detection pause so
 # the voice (TTS) gets the CPU; otherwise speech is generated slower than
 # real time and lags. The last results are kept while paused.
 vision_pause_event = threading.Event()
@@ -59,7 +61,7 @@ vision_pause_event = threading.Event()
 def stop_face_detection():
     """Request a clean shutdown of the camera thread."""
     camera_stop_event.set()
-    print("[FRIDAY] Camera shutdown requested.")
+    print(f"[{NAME}] Camera shutdown requested.")
 
 # Registration synchronization.
 registration_lock = threading.Lock()
@@ -91,8 +93,8 @@ def create_models():
         ""
     )
 
-    print("[FRIDAY] YuNet face detector loaded.")
-    print("[FRIDAY] SFace recognizer loaded.")
+    print(f"[{NAME}] YuNet face detector loaded.")
+    print(f"[{NAME}] SFace recognizer loaded.")
 
     return detector, recognizer
 
@@ -103,7 +105,7 @@ def load_faces():
 
     if not os.path.exists(DATABASE_FILE):
         known_faces = {}
-        print("[FRIDAY] No saved faces found.")
+        print(f"[{NAME}] No saved faces found.")
         return
 
     try:
@@ -118,11 +120,11 @@ def load_faces():
         known_faces = data
 
         print(
-            f"[FRIDAY] Loaded {len(known_faces)} registered people."
+            f"[{NAME}] Loaded {len(known_faces)} registered people."
         )
 
     except (OSError, json.JSONDecodeError, ValueError) as error:
-        print(f"[FRIDAY] Database error: {error}")
+        print(f"[{NAME}] Database error: {error}")
         known_faces = {}
 
 
@@ -137,11 +139,11 @@ def save_faces():
 
         os.replace(temporary_file, DATABASE_FILE)
 
-        print("[FRIDAY] Face database saved.")
+        print(f"[{NAME}] Face database saved.")
         return True
 
     except (OSError, TypeError, ValueError) as error:
-        print(f"[FRIDAY] Could not save database: {error}")
+        print(f"[{NAME}] Could not save database: {error}")
 
         if os.path.exists(temporary_file):
             try:
@@ -196,7 +198,7 @@ def identify_face(feature, recognizer):
 
             except (ValueError, TypeError, cv2.error) as error:
                 print(
-                    f"[FRIDAY] Could not compare saved face "
+                    f"[{NAME}] Could not compare saved face "
                     f"for {name}: {error}"
                 )
 
@@ -226,7 +228,7 @@ def register_person_by_name(name, timeout=10):
         registration_result = None
         registration_event.clear()
 
-    print(f"[FRIDAY] Waiting to register a face for {name}...")
+    print(f"[{NAME}] Waiting to register a face for {name}...")
 
     if not registration_event.wait(timeout):
 
@@ -296,7 +298,7 @@ def process_registration(current_features):
             registration_result = (True, requested_name)
             registration_event.set()
 
-    print(f"[FRIDAY] Registered {requested_name}.")
+    print(f"[{NAME}] Registered {requested_name}.")
 
 def get_face_count():
     with state_lock:
@@ -338,11 +340,11 @@ def start_face_detection():
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
     if not cap.isOpened():
-        print("[FRIDAY] Error: Could not open camera.")
+        print(f"[{NAME}] Error: Could not open camera.")
         cap.release()
         return
 
-    print("\n========== FRIDAY VISION ==========")
+    print(f"\n========== {NAME} VISION ==========")
     print("Headless mode enabled. No GUI will be created.")
     print("Multiple-face recognition enabled.")
     print("Voice registration is enabled.")
@@ -370,7 +372,7 @@ def start_face_detection():
 
             if not ret:
                 print(
-                    "\n[FRIDAY] Warning: Could not read camera frame."
+                    f"\n[{NAME}] Warning: Could not read camera frame."
                 )
                 time.sleep(0.1)
                 continue
@@ -415,7 +417,7 @@ def start_face_detection():
 
                     except cv2.error as error:
                         print(
-                            f"[FRIDAY] Face processing error: {error}"
+                            f"[{NAME}] Face processing error: {error}"
                         )
                         continue
 
@@ -454,7 +456,7 @@ def start_face_detection():
             unknown_count = len(current_results) - known_count
 
             print(
-                f"\r[FRIDAY Vision] Faces: {len(current_results)} | "
+                f"\r[{NAME} Vision] Faces: {len(current_results)} | "
                 f"Known: {known_count} | Unknown: {unknown_count}",
                 end="",
                 flush=True
@@ -467,7 +469,7 @@ def start_face_detection():
             camera_stop_event.wait(max(0.0, interval - elapsed))
 
     except Exception as error:
-        print(f"\n[FRIDAY] Camera error: {error}")
+        print(f"\n[{NAME}] Camera error: {error}")
 
     finally:
         camera_stop_event.set()
@@ -479,7 +481,7 @@ def start_face_detection():
             face_results = []
             latest_frame = None
 
-        print("\n[FRIDAY] Vision system stopped.")
+        print(f"\n[{NAME}] Vision system stopped.")
 
 if __name__ == "__main__":
     start_face_detection()

@@ -2,7 +2,7 @@ import time
 
 import serial
 
-from config import ARDUINO_PORT, ARDUINO_BAUD
+from config import NAME, ARDUINO_PORT, ARDUINO_BAUD
 
 
 class Arduino:
@@ -17,7 +17,7 @@ class Arduino:
 
         time.sleep(2)
 
-        print("[FRIDAY] Connected to Arduino.")
+        print(f"[{NAME}] Connected to Arduino.")
 
     def send(self, command):
 
@@ -33,7 +33,7 @@ class Arduino:
 
         except Exception as e:
 
-            print("[FRIDAY] Arduino error:", e)
+            print(f"[{NAME}] Arduino error:", e)
 
     @property
     def is_open(self):

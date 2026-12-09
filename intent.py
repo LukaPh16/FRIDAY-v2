@@ -6,7 +6,7 @@ Each built-in intent gets a score from simple language rules:
     WEAK   - might be this intent, qwen is asked to decide
     0      - not this intent
 
-qwen2.5:0.5b is too small to route every sentence on its own (in
+A small model is too unreliable to route every sentence on its own (in
 testing it sent "what is the capital of France" to the camera), so it
 only breaks ties between the intents the rules already suspect. It can
 never pick an intent the rules gave a score of 0.
@@ -19,7 +19,14 @@ import re
 
 import ollama
 
-from config import OLLAMA_MODEL, OLLAMA_KEEP_ALIVE, WAKEWORD
+from config import (
+    NAME,
+    OLLAMA_MODEL,
+    OLLAMA_KEEP_ALIVE,
+    OLLAMA_THINK,
+    OLLAMA_NUM_CTX,
+    WAKEWORD
+)
 
 STRONG = 2
 WEAK = 1
@@ -139,7 +146,7 @@ WAKE_PREFIXES = {"hey", "hi", "hello", "ok", "okay", "yo", "um", "uh", "so", "oh
 def split_wakeword(text):
     """
     Find the wake word at the start of what was said, allowing a
-    greeting first ("hey friday, what time is it").
+    greeting first ("hey jarvis, what time is it").
 
     Returns (found, rest_of_sentence).
     """
@@ -173,7 +180,7 @@ GOODBYE_PHRASES = {
 def is_goodbye(text):
     """
     Shutting down is hard to undo, so this only matches when the
-    whole sentence is a goodbye, e.g. "okay bye friday" but not
+    whole sentence is a goodbye, e.g. "okay bye jarvis" but not
     "turn off the lights".
     """
 
@@ -249,7 +256,7 @@ def extract_person_name(raw_text):
     name = NAME_PREFIX.sub("", name)
 
     name = re.sub(
-        r"[\s,]+(?:please|sir|friday|thanks|thank you)$",
+        rf"[\s,]+(?:please|sir|{re.escape(WAKEWORD)}|thanks|thank you)$",
         "",
         name,
         flags=re.IGNORECASE
@@ -276,7 +283,7 @@ TIME_SUBJECTS = {
 TIME_FOLLOWERS = {
     "is", "it", "now", "right", "today", "currently", "please", "sir",
     "exactly", "at", "the", "moment", "of", "week", "this", "we", "are",
-    "in", "here", "friday", "again",
+    "in", "here", WAKEWORD, "again",
 }
 
 # "what a day", "how much time", "last year" are not clock questions.
@@ -598,19 +605,29 @@ def score_intents(text):
 INTENT_PRIORITY = ["learn_face", "count", "who", "time", "see"]
 
 CLASSIFIER_SYSTEM = (
-    "Classify the user's sentence into exactly one label. Labels: "
-    "time, see, who, count, learn_face, chat. Answer with the label only."
+    "You sort sentences spoken to a home robot that has a camera. "
+    "Answer with one label only:\n"
+    "time - wants the current clock time or today's date\n"
+    "see - wants the robot to describe what its camera sees now\n"
+    "who - wants the robot to identify a person in front of it now\n"
+    "count - wants the number of people in front of the robot now\n"
+    "learn_face - wants the robot to save a person's face\n"
+    "chat - anything else, including questions about events, "
+    "schedules, songs, facts or other people"
 )
 
 CLASSIFIER_EXAMPLES = [
     ("what time is it", "time"),
     ("what day is it today", "time"),
+    ("what time is the game", "chat"),
+    ("time to go", "chat"),
     ("what do you see", "see"),
     ("what is on my desk", "see"),
     ("who is this", "who"),
     ("do you recognize him", "who"),
     ("how many people are in the room", "count"),
     ("remember this face", "learn_face"),
+    ("remember who this is", "learn_face"),
     ("tell me a story", "chat"),
     ("what is the biggest ocean", "chat"),
     ("who is she married to", "chat"),
@@ -637,12 +654,17 @@ def ask_qwen_for_intent(text, candidates):
         response = ollama.chat(
             model=OLLAMA_MODEL,
             messages=messages,
-            options={"temperature": 0, "num_predict": 5},
+            options={
+                "temperature": 0,
+                "num_predict": 5,
+                "num_ctx": OLLAMA_NUM_CTX
+            },
+            think=OLLAMA_THINK,
             keep_alive=OLLAMA_KEEP_ALIVE
         )
 
     except Exception as error:
-        print(f"[FRIDAY] Intent check failed: {error}")
+        print(f"[{NAME}] Intent check failed: {error}")
         return None
 
     answer = response["message"]["content"].strip().lower()
@@ -651,7 +673,7 @@ def ask_qwen_for_intent(text, candidates):
 
     label = match.group(0) if match else ""
 
-    print(f"[FRIDAY] qwen thinks {text!r} is: {label or answer!r}")
+    print(f"[{NAME}] qwen thinks {text!r} is: {label or answer!r}")
 
     return label if label in candidates else None
 

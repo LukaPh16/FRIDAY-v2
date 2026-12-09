@@ -1,9 +1,9 @@
 import os
 
-NAME = "FRIDAY"
+NAME = "JARVIS"
 CALLNAME = "sir"
 
-WAKEWORD = "friday"
+WAKEWORD = "jarvis"
 
 # Audio
 RATE = 48000
@@ -30,8 +30,17 @@ TTS_MODEL = os.path.join(
 )
 TTS_CONFIG = TTS_MODEL + ".json"
 
-OLLAMA_MODEL = "qwen2.5:0.5b"
+OLLAMA_MODEL = "qwen3:1.7b"
 OLLAMA_KEEP_ALIVE = "30m"
+
+# qwen3 "thinks" before answering by default, which adds seconds of
+# hidden reasoning to every reply. Off for a voice assistant.
+OLLAMA_THINK = False
+
+# Context window in tokens. JARVIS's prompts are short, and a smaller
+# window uses less memory. Every ollama call must use the same value,
+# or Ollama reloads the model each time it changes.
+OLLAMA_NUM_CTX = 2048
 
 # Arduino
 ARDUINO_PORT = "/dev/ttyACM0"

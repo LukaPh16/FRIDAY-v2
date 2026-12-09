@@ -4,11 +4,18 @@ from collections import deque
 
 import ollama
 
-from config import CALLNAME, OLLAMA_MODEL, OLLAMA_KEEP_ALIVE
+from config import (
+    NAME,
+    CALLNAME,
+    OLLAMA_MODEL,
+    OLLAMA_KEEP_ALIVE,
+    OLLAMA_THINK,
+    OLLAMA_NUM_CTX
+)
 from memory import memory_summary
 
 # The last few exchanges, so follow-up questions ("how old is he?")
-# have something to refer to. Kept short: qwen2.5:0.5b is small and
+# have something to refer to. Kept short: the model is small and
 # runs on the Jetson.
 HISTORY_TURNS = 3
 
@@ -25,12 +32,12 @@ def clear_history():
 
     history.clear()
 
-# Short example exchanges that set FRIDAY's tone. They're sent as
+# Short example exchanges that set JARVIS's tone. They're sent as
 # real chat turns, which qwen follows far better than a transcript
 # pasted into one message.
 examples = [
     ("Hello", f"Hello, {CALLNAME}."),
-    ("Who are you", f"I am Friday, your personal assistant, {CALLNAME}."),
+    ("Who are you", f"I am {NAME.title()}, your personal assistant, {CALLNAME}."),
     ("what is your purpose", f"To assist you efficiently, {CALLNAME}."),
     ("are you here", f"Yes, I am here, {CALLNAME}."),
 ]
@@ -38,7 +45,7 @@ examples = [
 
 def warmup_ollama():
 
-    print("[FRIDAY] Warming up Ollama...")
+    print(f"[{NAME}] Warming up Ollama...")
 
     ollama.chat(
         model=OLLAMA_MODEL,
@@ -49,12 +56,14 @@ def warmup_ollama():
             }
         ],
         options={
-            "num_predict": 1
+            "num_predict": 1,
+            "num_ctx": OLLAMA_NUM_CTX
         },
+        think=OLLAMA_THINK,
         keep_alive=OLLAMA_KEEP_ALIVE
     )
 
-    print("[FRIDAY] Ollama ready!")
+    print(f"[{NAME}] Ollama ready!")
 
 
 def enforce_callname(text):
@@ -94,7 +103,7 @@ def limit_sentences(text, max_sentences=2):
 def build_messages(prompt):
 
     system = (
-        "You are FRIDAY, a personal voice assistant. "
+        f"You are {NAME}, a personal voice assistant. "
         f"Always address the user as '{CALLNAME}'. "
         "Answer in one or two short sentences. Be concise and direct. "
         "Use the earlier conversation to understand follow-up questions."
@@ -127,8 +136,10 @@ def ask_ai(prompt):
         messages=build_messages(prompt),
         options={
             "num_predict": 30,
-            "temperature": 0.3
+            "temperature": 0.3,
+            "num_ctx": OLLAMA_NUM_CTX
         },
+        think=OLLAMA_THINK,
         keep_alive=OLLAMA_KEEP_ALIVE
     )
 

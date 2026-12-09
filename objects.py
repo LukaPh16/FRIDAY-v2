@@ -10,7 +10,7 @@ from camera import (
     get_latest_frame,
     vision_pause_event
 )
-from config import CALLNAME, OBJECT_DETECTION_FPS
+from config import NAME, CALLNAME, OBJECT_DETECTION_FPS
 
 try:
     import onnxruntime as ort
@@ -130,7 +130,7 @@ def load_object_detector():
     """
     Load YOLO and warm it up once. Returns True on success.
 
-    On failure detection stays disabled and FRIDAY keeps working.
+    On failure detection stays disabled and JARVIS keeps working.
     """
 
     global session
@@ -138,18 +138,18 @@ def load_object_detector():
     global input_width
     global input_height
 
-    print("[FRIDAY] Loading YOLO...")
+    print(f"[{NAME}] Loading YOLO...")
 
     if ort is None:
         print(
-            "[FRIDAY] Warning: onnxruntime is not installed. "
+            f"[{NAME}] Warning: onnxruntime is not installed. "
             "Object detection disabled."
         )
         return False
 
     if not os.path.isfile(YOLO_MODEL):
         print(
-            f"[FRIDAY] Warning: Missing YOLO model: {YOLO_MODEL}. "
+            f"[{NAME}] Warning: Missing YOLO model: {YOLO_MODEL}. "
             "Object detection disabled."
         )
         return False
@@ -182,7 +182,7 @@ def load_object_detector():
 
     except Exception as error:
         print(
-            f"[FRIDAY] Warning: Could not load YOLO: {error}. "
+            f"[{NAME}] Warning: Could not load YOLO: {error}. "
             "Object detection disabled."
         )
         return False
@@ -190,7 +190,7 @@ def load_object_detector():
     session = new_session
 
     print(
-        f"[FRIDAY] YOLO ready ({input_width}x{input_height}, "
+        f"[{NAME}] YOLO ready ({input_width}x{input_height}, "
         f"{session.get_providers()[0]})."
     )
 
@@ -343,7 +343,7 @@ def start_object_detection():
     try:
         while not object_stop_event.is_set():
 
-            # Paused while FRIDAY speaks (see camera.py).
+            # Paused while JARVIS speaks (see camera.py).
             if vision_pause_event.is_set():
                 object_stop_event.wait(0.05)
                 continue
@@ -367,7 +367,7 @@ def start_object_detection():
                     # Report each new error once, not every frame.
                     if str(error) != last_error:
                         print(
-                            f"\n[FRIDAY] Object detection error: "
+                            f"\n[{NAME}] Object detection error: "
                             f"{error}"
                         )
                         last_error = str(error)
@@ -385,7 +385,7 @@ def start_object_detection():
 def stop_object_detection():
     """Request a clean shutdown of the object detection thread."""
     object_stop_event.set()
-    print("[FRIDAY] Object detection shutdown requested.")
+    print(f"[{NAME}] Object detection shutdown requested.")
 
 
 def get_object_counts():
@@ -511,7 +511,7 @@ def describe_scene():
             counts = count_objects(detect_objects(frame))
 
         except Exception as error:
-            print(f"[FRIDAY] Object detection error: {error}")
+            print(f"[{NAME}] Object detection error: {error}")
             return (
                 f"My object detection isn't available right now, "
                 f"{CALLNAME}."
