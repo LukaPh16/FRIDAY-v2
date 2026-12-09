@@ -15,7 +15,10 @@ from config import (
     SILENCE_LIMIT,
     MAX_RECORD_SECONDS,
     MIC_NAME,
-    WHISPER_MODEL
+    WHISPER_MODEL,
+    WHISPER_PROMPT,
+    WHISPER_NO_SPEECH_THRESHOLD,
+    WHISPER_MIN_AVG_LOGPROB
 )
 
 
@@ -141,7 +144,53 @@ def transcribe(model, audio_data):
 
     result = model.transcribe(
         audio_np,
-        language="en"
+        language="en",
+        initial_prompt=WHISPER_PROMPT
     )
 
-    return result["text"].strip()
+    return speech_text(result)
+
+
+def speech_text(result):
+    """
+    Join the segments Whisper is fairly sure are real speech. With
+    WHISPER_PROMPT set, silence or noise can come back as "Jarvis",
+    which would wake the assistant by itself; such segments are
+    dropped and logged. Returns "" if nothing is left, which the main
+    loop ignores.
+    """
+
+    segments = result.get("segments")
+
+    # No segment info: nothing to judge by, keep the text as it was.
+    if not segments:
+        return result.get("text", "").strip()
+
+    kept = []
+
+    for segment in segments:
+
+        text = segment.get("text", "").strip()
+
+        no_speech = segment.get("no_speech_prob", 0.0)
+        logprob = segment.get("avg_logprob", 0.0)
+
+        too_quiet = no_speech >= WHISPER_NO_SPEECH_THRESHOLD
+
+        too_unsure = (
+            WHISPER_MIN_AVG_LOGPROB is not None
+            and logprob < WHISPER_MIN_AVG_LOGPROB
+        )
+
+        if too_quiet or too_unsure:
+
+            print(
+                f"[{NAME}] Discarded {text!r} "
+                f"(no_speech={no_speech:.2f}, logprob={logprob:.2f})"
+            )
+
+            continue
+
+        kept.append(text)
+
+    return " ".join(t for t in kept if t).strip()

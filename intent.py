@@ -25,7 +25,9 @@ from config import (
     OLLAMA_KEEP_ALIVE,
     OLLAMA_THINK,
     OLLAMA_NUM_CTX,
-    WAKEWORD
+    WAKEWORD,
+    WAKEWORD_ALIASES,
+    WAKEWORD_FUZZY_RATIO
 )
 
 STRONG = 2
@@ -143,10 +145,40 @@ def follows_within(words, firsts, seconds, gap):
 WAKE_PREFIXES = {"hey", "hi", "hello", "ok", "okay", "yo", "um", "uh", "so", "oh"}
 
 
+WAKE_ALIASES = {alias.lower() for alias in WAKEWORD_ALIASES} | {WAKEWORD}
+
+
+def clean_word(word):
+    """ "Jarvis," -> "jarvis" """
+
+    return re.sub(r"[^a-z0-9]", "", word.lower())
+
+
+def is_wakeword(word):
+    """
+    An alias exactly, or close enough to WAKEWORD. Fuzzy matching is
+    only against WAKEWORD itself: against the aliases too, "davis"
+    and "mavis" would get through.
+    """
+
+    if not word:
+        return False
+
+    if word in WAKE_ALIASES:
+        return True
+
+    ratio = difflib.SequenceMatcher(None, word, WAKEWORD).ratio()
+
+    return ratio >= WAKEWORD_FUZZY_RATIO
+
+
 def split_wakeword(text):
     """
-    Find the wake word at the start of what was said, allowing a
-    greeting first ("hey jarvis, what time is it").
+    Find the wake word at the start of what was said, allowing up to
+    two greeting words first ("hey jarvis, what time is it").
+
+    Also accepts common mishearings (WAKEWORD_ALIASES), near misses
+    ("jarvus"), and the word split in two by Whisper ("jar vis").
 
     Returns (found, rest_of_sentence).
     """
@@ -155,11 +187,22 @@ def split_wakeword(text):
 
     for i, word in enumerate(words[:3]):
 
-        if word == WAKEWORD:
+        word = clean_word(word)
+
+        if is_wakeword(word):
             return True, " ".join(words[i + 1:])
 
-        if word not in WAKE_PREFIXES:
-            break
+        if word in WAKE_PREFIXES or not word:
+            continue
+
+        if i + 1 < len(words):
+
+            joined = word + clean_word(words[i + 1])
+
+            if is_wakeword(joined):
+                return True, " ".join(words[i + 2:])
+
+        break
 
     return False, text
 
