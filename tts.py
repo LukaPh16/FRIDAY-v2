@@ -1,3 +1,4 @@
+import os
 import time
 
 from collections import deque
@@ -9,7 +10,15 @@ import sounddevice as sd
 
 from piper import PiperVoice
 
-from config import NAME, TTS_MODEL, TTS_CONFIG
+from config import (
+    NAME,
+    TTS_MODEL,
+    TTS_CONFIG,
+    TTS_FALLBACK_MODEL,
+    TTS_FALLBACK_CONFIG,
+    JARVIS_VOICE_REPO,
+    JARVIS_VOICE_DIR,
+)
 
 # Seconds of audio the sound card / PulseAudio keeps buffered.
 OUTPUT_LATENCY = 0.3
@@ -147,13 +156,81 @@ class AudioPlayer:
             self.stream = None
 
 
+def _voice_present(model, config):
+
+    return os.path.isfile(model) and os.path.isfile(config)
+
+
+def _download_jarvis_voice():
+    """
+    Download the Jarvis voice repo into JARVIS_VOICE_DIR.
+    Returns True if the model files are there afterwards.
+    """
+
+    print(
+        f"[{NAME}] Jarvis voice not found, downloading "
+        f"{JARVIS_VOICE_REPO} from Hugging Face into "
+        f"{JARVIS_VOICE_DIR}..."
+    )
+
+    try:
+
+        from huggingface_hub import snapshot_download
+
+        # The repo is ~1.9 GB (high version, training checkpoints);
+        # only fetch the model file and its .json that TTS_MODEL uses.
+        model_in_repo = os.path.relpath(
+            TTS_MODEL, JARVIS_VOICE_DIR
+        ).replace(os.sep, "/")
+
+        snapshot_download(
+            repo_id=JARVIS_VOICE_REPO,
+            local_dir=JARVIS_VOICE_DIR,
+            allow_patterns=[model_in_repo, model_in_repo + ".json"]
+        )
+
+    except Exception as e:
+
+        print(f"[{NAME}] WARNING: Could not download the Jarvis voice: {e}")
+        return False
+
+    if not _voice_present(TTS_MODEL, TTS_CONFIG):
+        print(
+            f"[{NAME}] WARNING: Download finished but {TTS_MODEL} "
+            f"(or its .json) is still missing."
+        )
+        return False
+
+    print(f"[{NAME}] Jarvis voice downloaded.")
+
+    return True
+
+
 def load_voice():
 
     print(f"[{NAME}] Loading Piper...")
 
+    model, config = TTS_MODEL, TTS_CONFIG
+
+    if not _voice_present(model, config) and not _download_jarvis_voice():
+
+        if not _voice_present(TTS_FALLBACK_MODEL, TTS_FALLBACK_CONFIG):
+            raise FileNotFoundError(
+                f"No Piper voice found. Jarvis voice missing at "
+                f"{TTS_MODEL} (and it could not be downloaded), and "
+                f"fallback Amy voice missing at {TTS_FALLBACK_MODEL}."
+            )
+
+        print(
+            f"[{NAME}] WARNING: Using the fallback Amy voice "
+            f"({TTS_FALLBACK_MODEL})."
+        )
+
+        model, config = TTS_FALLBACK_MODEL, TTS_FALLBACK_CONFIG
+
     voice = PiperVoice.load(
-        TTS_MODEL,
-        config_path=TTS_CONFIG
+        model,
+        config_path=config
     )
 
     # The first synthesis is slower, so do it now instead of on
@@ -161,7 +238,12 @@ def load_voice():
     for _ in voice.synthesize("Hello."):
         pass
 
-    print(f"[{NAME}] Piper ready ({TTS_MODEL}).")
+    # TTSEngine opens the output stream at this rate, so it always
+    # matches whichever voice was loaded.
+    print(
+        f"[{NAME}] Piper ready ({model}, "
+        f"{voice.config.sample_rate} Hz)."
+    )
 
     return voice
 

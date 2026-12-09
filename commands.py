@@ -1,6 +1,6 @@
 import datetime
 
-from camera import get_face_count, get_face_results
+from camera import get_face_count, get_face_results, is_camera_ready
 from config import NAME, CALLNAME
 from intent import detect_intent
 from memory import remember_fact, recall_fact
@@ -25,6 +25,9 @@ def tell_time(kind):
 
 def describe_face_count():
 
+    if not is_camera_ready():
+        return f"My camera isn't ready, {CALLNAME}."
+
     count = get_face_count()
 
     if count == 1:
@@ -41,6 +44,9 @@ def describe_face_count():
 
 
 def recognize_current_people():
+
+    if not is_camera_ready():
+        return f"My camera isn't ready, {CALLNAME}."
 
     results = get_face_results()
 

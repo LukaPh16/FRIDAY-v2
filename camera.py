@@ -1,11 +1,20 @@
 import cv2
+import glob
 import json
 import os
 import threading
 import numpy as np
 import time
 
-from config import NAME
+from config import (
+    NAME,
+    CAMERA_DEVICE,
+    CAMERA_FALLBACK_INDEXES,
+    CAMERA_RECONNECT_FAILURES,
+    CAMERA_RECONNECT_DELAY,
+    FRAME_WIDTH,
+    FRAME_HEIGHT,
+)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -23,15 +32,10 @@ RECOGNIZER_MODEL = os.path.join(
 
 DATABASE_FILE = os.path.join(BASE_DIR, "faces.json")
 
-CAMERA_INDEX = 0
-
-FRAME_WIDTH = 640
-
 # Cap face detection so it doesn't hog the CPU that the voice (TTS) also
 # needs. Uncapped, it runs at full camera speed and speech stutters
 # (ALSA underruns).
 FACE_DETECTION_FPS = 10
-FRAME_HEIGHT = 480
 
 # OpenCV cosine similarity threshold.
 FACE_THRESHOLD = 0.363
@@ -324,6 +328,122 @@ def get_latest_frame():
         return latest_frame.copy()
 
 
+def is_camera_ready():
+    """True once a camera frame has been read and the camera is up."""
+
+    with state_lock:
+        return latest_frame is not None
+
+
+def clear_vision_state():
+    """Drop face results and the last frame (camera is down)."""
+
+    global face_count
+    global face_results
+    global latest_frame
+
+    with state_lock:
+        face_count = 0
+        face_results = []
+        latest_frame = None
+
+
+def _camera_candidates():
+    """
+    Devices to try, in order: CAMERA_DEVICE, any other by-id webcam
+    capture node (camera swapped), then CAMERA_FALLBACK_INDEXES.
+    Each is (what to pass to VideoCapture, label, /dev/videoN).
+    """
+
+    candidates = []
+
+    by_id = [CAMERA_DEVICE] if CAMERA_DEVICE else []
+    by_id += sorted(glob.glob("/dev/v4l/by-id/*-video-index0"))
+
+    for path in by_id:
+        if os.path.exists(path):
+            candidates.append((path, path, os.path.realpath(path)))
+
+    # Metadata nodes (by-id "-index1" and up) can't capture; skip
+    # them when trying plain indexes.
+    metadata_nodes = {
+        os.path.realpath(path)
+        for path in glob.glob("/dev/v4l/by-id/*-video-index*")
+        if not path.endswith("-video-index0")
+    }
+
+    for index in CAMERA_FALLBACK_INDEXES:
+        node = f"/dev/video{index}"
+        if os.path.exists(node) and node not in metadata_nodes:
+            candidates.append((index, f"index {index}", node))
+
+    # Try each /dev/videoN only once.
+    seen = set()
+    unique = []
+
+    for candidate in candidates:
+        if candidate[2] not in seen:
+            seen.add(candidate[2])
+            unique.append(candidate)
+
+    return unique
+
+
+def open_camera():
+    """
+    Open the first camera that works and return the VideoCapture,
+    or None. A camera only counts if it opens and a test frame can
+    be read.
+    """
+
+    for source, label, node in _camera_candidates():
+
+        cap = cv2.VideoCapture(source, cv2.CAP_V4L2)
+
+        try:
+            if cap.isOpened():
+
+                cap.set(
+                    cv2.CAP_PROP_FOURCC,
+                    cv2.VideoWriter_fourcc(*"MJPG")
+                )
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_WIDTH)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_HEIGHT)
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+                ret, frame = cap.read()
+
+                if ret and frame is not None:
+                    print(f"\n[{NAME}] Camera opened: {label} ({node})")
+                    return cap
+
+        except cv2.error as error:
+            print(f"\n[{NAME}] Camera {label} failed: {error}")
+
+        cap.release()
+
+    return None
+
+
+def wait_for_camera():
+    """
+    Retry open_camera() every CAMERA_RECONNECT_DELAY seconds until
+    it works (returns the capture) or shutdown is requested
+    (returns None).
+    """
+
+    while not camera_stop_event.is_set():
+
+        cap = open_camera()
+
+        if cap is not None:
+            return cap
+
+        camera_stop_event.wait(CAMERA_RECONNECT_DELAY)
+
+    return None
+
+
 def start_face_detection():
     global face_count
     global face_results
@@ -333,16 +453,20 @@ def start_face_detection():
 
     load_faces()
 
-    cap = cv2.VideoCapture(CAMERA_INDEX)
+    cap = open_camera()
 
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_WIDTH)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_HEIGHT)
-    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    if cap is None:
+        print(
+            f"[{NAME}] Error: Could not open camera. Retrying every "
+            f"{CAMERA_RECONNECT_DELAY:g}s..."
+        )
 
-    if not cap.isOpened():
-        print(f"[{NAME}] Error: Could not open camera.")
-        cap.release()
-        return
+        cap = wait_for_camera()
+
+        if cap is None:
+            # Shutdown was requested while waiting.
+            print(f"[{NAME}] Vision system stopped.")
+            return
 
     print(f"\n========== {NAME} VISION ==========")
     print("Headless mode enabled. No GUI will be created.")
@@ -354,6 +478,10 @@ def start_face_detection():
     # the models were loading must not be lost.
 
     interval = 1.0 / max(FACE_DETECTION_FPS, 0.1)
+
+    # Consecutive failed reads; the warning is printed once per
+    # outage, on the first one.
+    read_failures = 0
 
     try:
         while not camera_stop_event.is_set():
@@ -371,11 +499,39 @@ def start_face_detection():
                 break
 
             if not ret:
-                print(
-                    f"\n[{NAME}] Warning: Could not read camera frame."
-                )
-                time.sleep(0.1)
+
+                read_failures += 1
+
+                if read_failures == 1:
+                    print(
+                        f"\n[{NAME}] Warning: Could not read camera frame."
+                    )
+
+                if read_failures >= CAMERA_RECONNECT_FAILURES:
+
+                    cap.release()
+                    cap = None
+
+                    print(f"\n[{NAME}] Camera lost, reconnecting...")
+
+                    # Don't answer "who is this" / "what do you see"
+                    # from old data while the camera is down.
+                    clear_vision_state()
+
+                    cap = wait_for_camera()
+
+                    if cap is None:
+                        # Shutdown was requested while waiting.
+                        break
+
+                    read_failures = 0
+
+                    continue
+
+                camera_stop_event.wait(0.1)
                 continue
+
+            read_failures = 0
 
             # Share the frame before mirroring so object detection
             # sees the real orientation. cv2.flip returns a new
@@ -474,12 +630,10 @@ def start_face_detection():
     finally:
         camera_stop_event.set()
 
-        cap.release()
+        if cap is not None:
+            cap.release()
 
-        with state_lock:
-            face_count = 0
-            face_results = []
-            latest_frame = None
+        clear_vision_state()
 
         print(f"\n[{NAME}] Vision system stopped.")
 

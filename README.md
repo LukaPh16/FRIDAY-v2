@@ -8,7 +8,7 @@ Still a work in progress, so expect things to change.
 
 - Listens for the wake word "Jarvis", or always listens if you tell it to
 - Answers questions with a small local LLM (qwen2.5:0.5b through Ollama)
-- Talks back with Piper, voice "amy"
+- Talks back with Piper, using the Jarvis voice ([jgkawell/jarvis](https://huggingface.co/jgkawell/jarvis) on Hugging Face)
 - Learns faces by voice and recognizes people later
 - Describes what it sees with YOLO11n, e.g. "I see Luka, a laptop and two cups, sir."
 - Remembers simple facts you tell it
@@ -67,8 +67,10 @@ NVIDIA's torch 2.4 is built against numpy 1.x, so numpy has to stay below 2 (and
 
 ```
 venv/bin/pip install --no-deps piper-tts
-venv/bin/pip install "numpy<2" "opencv-python<4.12" pathvalidate scipy soundfile openai-whisper ollama pyaudio sounddevice pyserial onnxruntime requests
+venv/bin/pip install "numpy<2" "opencv-python<4.12" pathvalidate scipy soundfile openai-whisper ollama pyaudio sounddevice pyserial onnxruntime requests huggingface_hub
 ```
+
+`huggingface_hub` is used to download the Jarvis voice on first start.
 
 Install Ollama and pull the model:
 
@@ -85,16 +87,34 @@ FRIDAY-v2/
     face_recognition_sface_2021dec.onnx
     yolo11n.onnx
     piper/
-      en_US-amy-medium.onnx
+      en_US-amy-medium.onnx        (fallback voice)
       en_US-amy-medium.onnx.json
+      jarvis/                      (downloaded automatically)
 ```
 
-- Piper Amy voice: https://huggingface.co/rhasspy/piper-voices/tree/v1.0.0/en/en_US/amy/medium (the voice is set with `TTS_MODEL` in config.py)
+- Piper Jarvis voice (medium quality): https://huggingface.co/jgkawell/jarvis. You don't need to download it yourself: on first start, if it's missing, JARVIS downloads it into `models/piper/jarvis/` with huggingface_hub. It only fetches the medium model and its .json (about 61 MB), not the whole 1.9 GB repo. To get it ahead of time, run `venv/bin/hf download jgkawell/jarvis en/en_GB/jarvis/medium/jarvis-medium.onnx en/en_GB/jarvis/medium/jarvis-medium.onnx.json --local-dir models/piper/jarvis`. The voice files are not included in the repo (`models/` is in .gitignore). The voice is set with `TTS_MODEL` in config.py.
+- Piper Amy voice (fallback): https://huggingface.co/rhasspy/piper-voices/tree/v1.0.0/en/en_US/amy/medium. Used if the Jarvis voice is missing and can't be downloaded (e.g. no internet), so JARVIS still starts offline. Set with `TTS_FALLBACK_MODEL` in config.py.
 
 - YuNet and SFace: https://github.com/opencv/opencv_zoo
 - YOLO11n: exported from Ultralytics with `yolo export model=yolo11n.pt format=onnx`
 
 If yolo11n.onnx is missing it still runs, it just says object detection isn't available.
+
+### Camera device
+
+The webcam's `/dev/videoN` number can change after a reboot or a USB reconnect, so JARVIS opens it by its permanent name instead. To find yours:
+
+```
+ls -l /dev/v4l/by-id/
+```
+
+or run `venv/bin/python camera_index_check.py`, which also shows which `/dev/videoN` each name points to. Use the entry ending in `-video-index0` (`-index1` is a metadata node and can't capture), and put the full path in `CAMERA_DEVICE` in config.py:
+
+```
+CAMERA_DEVICE = "/dev/v4l/by-id/usb-046d_C270_HD_WEBCAM_200901010001-video-index0"
+```
+
+If that device is missing, JARVIS tries any other webcam in `/dev/v4l/by-id/`, then the indexes in `CAMERA_FALLBACK_INDEXES`. If the camera drops out while running, JARVIS reconnects to it by itself (see `CAMERA_RECONNECT_FAILURES` and `CAMERA_RECONNECT_DELAY`).
 
 Then run:
 
@@ -119,7 +139,7 @@ Settings like the assistant's name, the wake word, what it calls you, mic name a
 - objects.py: YOLO object detection
 - arduino.py: serial connection to the Arduino
 - test_describe_scene.py: test for the "what do you see" sentences, no hardware needed
-- camera_index_check.py: finds which camera index works
+- camera_index_check.py: lists the cameras' permanent /dev/v4l/by-id names and which camera index works
 - drop_caches.sh: frees up RAM on the Jetson
 
 ## To do

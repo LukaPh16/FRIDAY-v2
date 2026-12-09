@@ -50,13 +50,27 @@ WHISPER_NO_SPEECH_THRESHOLD = 0.6
 # less sure). Set to None to turn this check off.
 WHISPER_MIN_AVG_LOGPROB = -1.0
 
-# Piper voice (Amy, medium quality). Files live in models/piper.
+# Piper voice: Jarvis (medium quality) from Hugging Face. It is
+# downloaded into models/piper/jarvis on first start if missing.
+# Medium was chosen over high: on the Jetson, high took ~0.55-0.6x
+# real time to synthesize vs ~0.2x for medium.
 _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
+JARVIS_VOICE_REPO = "jgkawell/jarvis"
+JARVIS_VOICE_DIR = os.path.join(_BASE_DIR, "models", "piper", "jarvis")
+
 TTS_MODEL = os.path.join(
-    _BASE_DIR, "models", "piper", "en_US-amy-medium.onnx"
+    JARVIS_VOICE_DIR, "en", "en_GB", "jarvis", "medium",
+    "jarvis-medium.onnx"
 )
 TTS_CONFIG = TTS_MODEL + ".json"
+
+# Used when the Jarvis voice is missing and can't be downloaded
+# (e.g. no internet).
+TTS_FALLBACK_MODEL = os.path.join(
+    _BASE_DIR, "models", "piper", "en_US-amy-medium.onnx"
+)
+TTS_FALLBACK_CONFIG = TTS_FALLBACK_MODEL + ".json"
 
 OLLAMA_MODEL = "qwen3:1.7b"
 OLLAMA_KEEP_ALIVE = "30m"
@@ -79,3 +93,24 @@ MEMORY_FILE = "memory.json"
 
 # Object detection
 OBJECT_DETECTION_FPS = 3
+
+# Camera
+# The /dev/videoN number changes after reboots and USB reconnects, so
+# the webcam is opened by its permanent by-id name (see README,
+# "Camera device"). Use the "-video-index0" entry; "-index1" is the
+# metadata node and can't capture.
+CAMERA_DEVICE = (
+    "/dev/v4l/by-id/usb-046d_C270_HD_WEBCAM_200901010001-video-index0"
+)
+
+# Tried in order if CAMERA_DEVICE (and any other by-id webcam) fails.
+CAMERA_FALLBACK_INDEXES = list(range(0, 6))
+
+# Consecutive failed frame reads before the camera is reopened.
+CAMERA_RECONNECT_FAILURES = 15
+
+# Seconds between attempts to reopen the camera.
+CAMERA_RECONNECT_DELAY = 2.0
+
+FRAME_WIDTH = 640
+FRAME_HEIGHT = 480
