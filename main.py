@@ -7,6 +7,7 @@ import pyaudio
 from arduino import Arduino
 from audio_input import (
     load_whisper,
+    warmup_whisper,
     find_mic,
     open_mic_stream,
     read_chunk,
@@ -60,6 +61,8 @@ class Resources:
 def start_up(res):
 
     res.model = load_whisper()
+
+    warmup_whisper(res.model)
 
     voice = load_voice()
 

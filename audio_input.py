@@ -32,6 +32,21 @@ def load_whisper():
     )
 
 
+def warmup_whisper(model):
+    """
+    Transcribe one second of silence. The first transcription after
+    loading sets up the GPU and takes several seconds; doing it at
+    startup keeps the first real voice command fast.
+    """
+
+    print(f"[{NAME}] Warming up Whisper...")
+
+    # 16-bit samples: two bytes each.
+    transcribe(model, bytes(RATE * 2))
+
+    print(f"[{NAME}] Whisper ready!")
+
+
 def find_mic(p):
 
     target = MIC_NAME
