@@ -151,8 +151,6 @@ def test_box_math():
           stream.object_box(box, 640, False) == box)
 
 
-
-
 class FakeSession:
     def __init__(self, output):
         self.output = output
@@ -228,6 +226,87 @@ def test_rendering():
     stream.STREAM_MIRROR = True
 
     check("source frame is never drawn on", (frame == original).all())
+
+
+def simulate(smoother, detections_per_second, position, seconds=4.0):
+    """
+    Drive a smoother at 15 fps with a 100x100 box whose left edge is
+    position(t). Returns (raw x, smoothed x, true x) per frame.
+    """
+
+    rows = []
+    detected = None
+    next_detection = 0.0
+
+    for i in range(int(seconds * 15)):
+        t = i / 15
+
+        if t >= next_detection - 1e-9:
+            detected = {"box": (round(position(t)), 100, 100, 100),
+                        "label": "cup"}
+            next_detection += 1 / detections_per_second
+
+        [(_, box)] = smoother.update([detected], "box", "label", 1000 + t)
+        rows.append((detected["box"][0], box[0], position(t)))
+
+    return np.array(rows, float)
+
+
+def test_smoothing():
+    for name, like, rate in (("faces", stream.face_smoother, 10),
+                             ("objects", stream.object_smoother, 3)):
+
+        def new():
+            return stream.BoxSmoother(like.glide, like.predict, like.hold)
+
+        # Side to side, as someone moving in front of the camera.
+        rows = simulate(
+            new(), rate, lambda t: 300 + 150 * np.sin(1.5 * t)
+        )[15:]
+
+        raw, smooth, true = rows.T
+
+        raw_jump = np.abs(np.diff(raw)).max()
+        jump = np.abs(np.diff(smooth)).max()
+        raw_error = np.abs(raw - true).mean()
+        error = np.abs(smooth - true).mean()
+
+        check(f"{name}: moving box makes smaller jumps",
+              jump < raw_jump * 0.75,
+              f"largest step {raw_jump:.0f} -> {jump:.0f} px")
+        check(f"{name}: box doesn't trail much more than without",
+              error <= raw_error + 10,
+              f"average distance from object {raw_error:.0f} -> "
+              f"{error:.0f} px")
+
+        # Moves, then stops dead after one second.
+        smooth = simulate(new(), rate, lambda t: 100 + 150 * min(t, 1))[:, 1]
+
+        check(f"{name}: settles on the object after it stops",
+              abs(smooth[-1] - 250) <= 1 and smooth.max() <= 250 + 30,
+              f"overshoot {smooth.max() - 250:.0f} px")
+
+    def cup(x, label="cup"):
+        return {"box": (x, 100, 50, 50), "label": label}
+
+    smoother = stream.BoxSmoother(0.1, 0.3, 0.5)
+
+    def update(items, now):
+        return [
+            (item["label"], box[0])
+            for item, box in smoother.update(items, "box", "label", now)
+        ]
+
+    check("first detection is drawn exactly",
+          update([cup(100), cup(400)], 10.0) == [("cup", 100), ("cup", 400)])
+    check("a missed detection doesn't blink",
+          update([cup(100)], 10.2) == [("cup", 100), ("cup", 400)])
+    check("a box that is gone disappears",
+          update([cup(100)], 10.6) == [("cup", 100)])
+    check("a different label is a new box, not a moved one",
+          ("book", 130) in update([cup(130, "book")], 10.7))
+    check("no gliding from old positions after a pause",
+          update([cup(130)], 20.0) == [("cup", 130)])
 
 
 def test_server():
@@ -447,6 +526,7 @@ if __name__ == "__main__":
     stream.get_objects = lambda: OBJECTS
 
     test_rendering()
+    test_smoothing()
 
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))

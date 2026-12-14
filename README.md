@@ -123,6 +123,10 @@ Then run:
 venv/bin/python main.py
 ```
 
+Ctrl+C or "goodbye" to stop. memory.json and faces.json get created on their own.
+
+Settings like the assistant's name, the wake word, what it calls you, mic name and sensitivity, and the Arduino port are all in config.py.
+
 ### Terminal and typing
 
 The terminal is split up so nothing overwrites anything: the log scrolls at the top, below it the mic level, the camera (face count) and the current state each have their own row, and the bottom row is for typing.
@@ -153,10 +157,6 @@ STREAM_PASSWORD = "something long"
 Always set a password in that case, otherwise anyone on those networks can watch your camera. The browser asks for it once; the user name is `jarvis`. The connection is plain HTTP, so on a Wi-Fi network you don't trust, use the Tailscale address (Tailscale encrypts it). JARVIS prints the addresses to open when it starts. config.py is in git, so don't push your password to GitHub.
 
 The other `STREAM_` settings in config.py set the port, frame rate, JPEG quality, mirroring and the default overlay. `STREAM_ENABLED = False` turns the live view off.
-
-Ctrl+C or "goodbye" to stop. memory.json and faces.json get created on their own.
-
-Settings like the assistant's name, the wake word, what it calls you, mic name and sensitivity, and the Arduino port are all in config.py.
 
 ## Files
 
