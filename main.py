@@ -2,15 +2,11 @@ import re
 
 from threading import Thread
 
-import pyaudio
-
 from arduino import Arduino
 from audio_input import (
     load_whisper,
     warmup_whisper,
-    find_mic,
-    open_mic_stream,
-    read_chunk,
+    Microphone,
     get_db,
     record_until_silence,
     transcribe
@@ -39,6 +35,7 @@ from objects import (
     stop_object_detection,
     get_object_detections
 )
+from shutdown import install as install_ctrl_c, start_deadline
 from stream import start_stream_server, stop_stream_server
 from tts import load_voice, TTSEngine
 from ui import ui, show_mic_level
@@ -55,8 +52,7 @@ class Resources:
 
         self.model = None
         self.arduino = None
-        self.p = None
-        self.stream = None
+        self.mic = None
         self.tts = None
         self.camera_thread = None
         self.object_thread = None
@@ -74,13 +70,9 @@ def start_up(res):
 
     res.arduino = Arduino()
 
-    # One PyAudio instance is used for finding the mic and
-    # opening the stream, and is terminated in cleanup().
-    res.p = pyaudio.PyAudio()
-
-    device_index = find_mic(res.p)
-
-    res.stream = open_mic_stream(res.p, device_index)
+    # Keeps looking for the microphone if it isn't there (yet).
+    res.mic = Microphone()
+    res.mic.start()
 
     print(f"[{NAME}] Listening...")
 
@@ -180,27 +172,14 @@ def cleanup(res):
             print(f"[{NAME}] TTS cleanup:", e)
 
     # 4. Close the microphone.
-    if res.stream is not None:
+    if res.mic is not None:
         try:
-            if res.stream.is_active():
-                res.stream.stop_stream()
-
-            res.stream.close()
-
+            res.mic.close()
             print(f"[{NAME}] Microphone closed.")
-
         except Exception as e:
             print(f"[{NAME}] Microphone cleanup error:", e)
 
-    # 5. Release PyAudio.
-    if res.p is not None:
-        try:
-            res.p.terminate()
-            print(f"[{NAME}] PyAudio released.")
-        except Exception as e:
-            print(f"[{NAME}] PyAudio cleanup error:", e)
-
-    # 6. Turn off and close Arduino communication.
+    # 5. Turn off and close Arduino communication.
     if res.arduino is not None:
         try:
             if res.arduino.is_open:
@@ -234,7 +213,7 @@ def clean_typed(text):
     return re.sub(r"[.!?,]+(?=\s|$)", "", text.lower()).strip()
 
 
-def main(model, arduino, stream, tts):
+def main(model, arduino, mic, tts):
 
     mode = "WAKE"
     waiting_for_command = False
@@ -265,7 +244,12 @@ def main(model, arduino, stream, tts):
 
         else:
 
-            data = read_chunk(stream)
+            # Never waits long, so typed text is handled even when
+            # the microphone is gone.
+            data = mic.read()
+
+            if data is None:
+                continue
 
             db = get_db(data)
 
@@ -280,9 +264,14 @@ def main(model, arduino, stream, tts):
 
             # Typing something stops the recording, so noise in the
             # room (or of the keyboard) doesn't delay the answer.
-            audio_data = record_until_silence(stream, ui.has_text)
+            audio_data = record_until_silence(mic, ui.has_text)
 
             if audio_data is None:
+
+                # The microphone was lost: don't stay on LISTEN.
+                if not ui.has_text():
+                    go_idle(arduino, mode)
+
                 continue
 
             arduino.set_mode("THINK")
@@ -558,12 +547,14 @@ if __name__ == "__main__":
 
     res = Resources()
 
+    install_ctrl_c()
+
     try:
         ui.start()
 
         start_up(res)
 
-        main(res.model, res.arduino, res.stream, res.tts)
+        main(res.model, res.arduino, res.mic, res.tts)
 
     except KeyboardInterrupt:
         print(f"\n[{NAME}] Interrupted by user.")
@@ -573,6 +564,9 @@ if __name__ == "__main__":
         raise
 
     finally:
+        # A device that hangs must not keep JARVIS from quitting.
+        start_deadline()
+
         try:
             cleanup(res)
 

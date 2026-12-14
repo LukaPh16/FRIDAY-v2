@@ -19,7 +19,7 @@ Still a work in progress, so expect things to change.
 ## Hardware
 
 - NVIDIA Jetson (JetPack, Python 3.10)
-- USB microphone
+- USB microphone (recorded with `arecord` from alsa-utils)
 - USB webcam
 - Speaker
 - Arduino on /dev/ttyACM0
@@ -68,7 +68,7 @@ NVIDIA's torch 2.4 is built against numpy 1.x, so numpy has to stay below 2 (and
 
 ```
 venv/bin/pip install --no-deps piper-tts
-venv/bin/pip install "numpy<2" "opencv-python<4.12" pathvalidate scipy soundfile openai-whisper ollama pyaudio sounddevice pyserial onnxruntime requests huggingface_hub
+venv/bin/pip install "numpy<2" "opencv-python<4.12" pathvalidate scipy soundfile openai-whisper ollama sounddevice pyserial onnxruntime requests huggingface_hub
 ```
 
 `huggingface_hub` is used to download the Jarvis voice on first start.
@@ -127,6 +127,18 @@ Ctrl+C or "goodbye" to stop. memory.json and faces.json get created on their own
 
 Settings like the assistant's name, the wake word, what it calls you, mic name and sensitivity, and the Arduino port are all in config.py.
 
+### If a USB device drops out
+
+The camera and microphone can be unplugged or crash while JARVIS runs: it keeps going, still answers typed text, and reconnects by itself. Ctrl+C always works; if something hangs while shutting down, JARVIS quits after 10 seconds, or at once if you press Ctrl+C again.
+
+On the Jetson the whole USB controller can also crash, which takes the camera, mic, Arduino and Bluetooth with it (`journalctl -k` shows "xHCI host controller not responding, assume dead"). Only root can restart it, so install the small service that does that (once):
+
+```
+sudo system/install.sh
+```
+
+It also keeps the webcam from being suspended. `sudo system/install.sh remove` undoes it. The service is made for the Orin Nano developer kit, which has a built-in USB hub; it takes a USB controller without any device as crashed.
+
 ### Terminal and typing
 
 The terminal is split up so nothing overwrites anything: the log scrolls at the top, below it the mic level, the camera (face count) and the current state each have their own row, and the bottom row is for typing.
@@ -165,6 +177,7 @@ The other `STREAM_` settings in config.py set the port, frame rate, JPEG quality
 - audio_input.py: mic, recording and Whisper
 - tts.py: Piper voice output
 - ui.py: terminal layout and text input
+- shutdown.py: makes Ctrl+C work even when something hangs
 - llm.py: Ollama
 - commands.py: the built-in commands
 - memory.py: remember / recall
@@ -174,6 +187,8 @@ The other `STREAM_` settings in config.py set the port, frame rate, JPEG quality
 - arduino.py: serial connection to the Arduino
 - test_describe_scene.py: test for the "what do you see" sentences, no hardware needed
 - test_stream.py: test for the live camera view, no camera needed
+- test_recovery.py: test for losing USB devices, typing and Ctrl+C, no hardware needed
+- system/: service that restarts a crashed USB controller, and its installer
 - camera_index_check.py: lists the cameras' permanent /dev/v4l/by-id names and which camera index works
 - drop_caches.sh: frees up RAM on the Jetson
 

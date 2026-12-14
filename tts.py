@@ -27,6 +27,10 @@ OUTPUT_LATENCY = 0.3
 # speak() returns.
 BLUETOOTH_DELAY = 0.15
 
+# If the sound card asks for no audio for this long, it has died and
+# the output is opened again. Otherwise speak() would wait forever.
+OUTPUT_STALLED = 2.0
+
 
 class AudioPlayer:
     """
@@ -50,6 +54,7 @@ class AudioPlayer:
         self.offset = 0
         self.lock = Lock()
         self.stream = None
+        self.last_callback = 0.0
 
         # True while a reply is being played; used to count gaps.
         self.active = False
@@ -57,8 +62,13 @@ class AudioPlayer:
 
     def start(self):
 
+        if self.stalled():
+            self.close()
+
         if self.stream is not None:
             return
+
+        self.last_callback = time.monotonic()
 
         self.stream = sd.OutputStream(
             samplerate=self.sample_rate,
@@ -71,6 +81,13 @@ class AudioPlayer:
         )
 
         self.stream.start()
+
+    def stalled(self):
+
+        return (
+            self.stream is not None
+            and time.monotonic() - self.last_callback > OUTPUT_STALLED
+        )
 
     def add(self, audio):
 
@@ -114,6 +131,8 @@ class AudioPlayer:
 
     def callback(self, outdata, frames, time_info, status):
 
+        self.last_callback = time.monotonic()
+
         out = outdata[:, 0]
         filled = 0
 
@@ -150,10 +169,24 @@ class AudioPlayer:
 
     def close(self):
 
-        if self.stream is not None:
-            self.stream.abort()
-            self.stream.close()
-            self.stream = None
+        stream = self.stream
+
+        if stream is None:
+            return
+
+        self.stream = None
+
+        def close_stream():
+            try:
+                stream.abort()
+                stream.close()
+            except Exception as e:
+                print(f"[{NAME}] Could not close audio output:", e)
+
+        # Closing a dead device can hang, so don't wait for it long.
+        thread = Thread(target=close_stream, daemon=True)
+        thread.start()
+        thread.join(timeout=2)
 
 
 def _voice_present(model, config):
@@ -331,6 +364,10 @@ class TTSEngine:
 
                 if self.stop_event.is_set():
                     return
+
+                if player.stalled():
+                    player.clear()
+                    raise RuntimeError("audio output stopped responding")
 
             # The sound card and Bluetooth still hold the last part,
             # so wait for it to be heard before returning (otherwise

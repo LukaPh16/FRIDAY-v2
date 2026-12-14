@@ -1,7 +1,14 @@
+import os
+import re
+import select
+import subprocess
+import threading
+import time
+
+from collections import deque
 from math import gcd
 
 import numpy as np
-import pyaudio
 import whisper
 
 from scipy.signal import resample_poly
@@ -21,7 +28,7 @@ from config import (
     WHISPER_NO_SPEECH_THRESHOLD,
     WHISPER_MIN_AVG_LOGPROB
 )
-from ui import show_mic_level
+from ui import ui, show_mic_level
 
 
 def load_whisper():
@@ -49,45 +56,182 @@ def warmup_whisper(model):
     print(f"[{NAME}] Whisper ready!")
 
 
-def find_mic(p):
+def find_mic():
+    """
+    The ALSA device of the microphone named MIC_NAME, or None. Looked up
+    again on every (re)connect: card numbers change.
+    """
 
-    target = MIC_NAME
+    try:
+        listing = subprocess.run(
+            ["arecord", "-l"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env={**os.environ, "LC_ALL": "C"}
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
 
-    for i in range(p.get_device_count()):
+    # card 2: Device [USB Composite Device], device 0: USB Audio [Audio]
+    for card, card_name, device, name in re.findall(
+        r"^card \d+: (\S+) \[(.*?)\], device (\d+): .*\[(.*?)\]$",
+        listing,
+        re.MULTILINE
+    ):
+        if MIC_NAME.lower() in f"{card_name}: {name}".lower():
+            return f"plughw:CARD={card},DEV={device}"
 
-        info = p.get_device_info_by_index(i)
-
-        if info["maxInputChannels"] > 0:
-
-            name = info["name"]
-
-            if target.lower() in name.lower():
-
-                print(f"[{NAME}] Using microphone: {name}")
-
-                return i
-
-    raise Exception("USB microphone not found!")
-
-
-def open_mic_stream(p, device_index):
-
-    return p.open(
-        format=pyaudio.paInt16,
-        channels=1,
-        rate=RATE,
-        input=True,
-        input_device_index=device_index,
-        frames_per_buffer=CHUNK_SIZE
-    )
+    return None
 
 
-def read_chunk(stream):
+class Microphone:
+    """
+    Records with arecord in a separate process, and starts it again when
+    the microphone disappears. A USB microphone that dies can leave the
+    program reading it stuck for good; this way that is only arecord,
+    and never JARVIS.
+    """
 
-    return stream.read(
-        CHUNK_SIZE,
-        exception_on_overflow=False
-    )
+    # No sound data for this long (seconds) means the mic is gone.
+    LOST_AFTER = 1.5
+
+    RECONNECT_DELAY = 0.5
+
+    # Sound older than this is dropped when the main loop comes back
+    # from doing something else (e.g. speaking).
+    STALE_AFTER = 0.5
+
+    def __init__(self):
+
+        self.connected = False
+        self.process = None
+        self.last_read = 0.0
+
+        # About two seconds.
+        self.chunks = deque(maxlen=2 * RATE // CHUNK_SIZE)
+        self.condition = threading.Condition()
+        self.stop_event = threading.Event()
+
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+
+        self.thread.start()
+
+    def read(self, timeout=0.2):
+        """The next CHUNK_SIZE samples, or None if there are none."""
+
+        with self.condition:
+
+            now = time.monotonic()
+
+            if now - self.last_read > self.STALE_AFTER:
+                self.chunks.clear()
+
+            self.condition.wait_for(lambda: self.chunks, timeout)
+
+            self.last_read = time.monotonic()
+
+            return self.chunks.popleft() if self.chunks else None
+
+    def close(self):
+
+        self.stop_event.set()
+        self._kill()
+        self.thread.join(timeout=2)
+
+    def _kill(self):
+
+        process = self.process
+
+        if process is not None:
+            try:
+                process.kill()
+                process.wait(timeout=1)
+            except (OSError, subprocess.TimeoutExpired):
+                # Stuck in the driver. It ends once that lets go.
+                pass
+
+    def _run(self):
+
+        # Print a problem once, not on every attempt.
+        warned = False
+
+        while not self.stop_event.is_set():
+
+            device = find_mic()
+
+            if device is not None and self._record(device):
+                warned = False
+
+            if self.stop_event.is_set():
+                break
+
+            if not warned:
+                print(f"[{NAME}] Microphone not available, reconnecting...")
+                warned = True
+
+            ui.set_status("mic", "not available, reconnecting...")
+
+            self.stop_event.wait(self.RECONNECT_DELAY)
+
+    def _record(self, device):
+        """Record until the mic is lost. Returns True if it worked."""
+
+        try:
+            self.process = subprocess.Popen(
+                [
+                    "arecord", "-q", "-D", device, "-t", "raw",
+                    "-f", "S16_LE", "-c", "1", "-r", str(RATE),
+                    "--period-time=20000", "--buffer-time=200000"
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                # Ctrl+C in the terminal is for JARVIS only.
+                start_new_session=True
+            )
+        except OSError as e:
+            print(f"[{NAME}] Could not run arecord: {e}")
+            return False
+
+        output = self.process.stdout
+        chunk_bytes = CHUNK_SIZE * 2
+        data = b""
+
+        try:
+            while not self.stop_event.is_set():
+
+                ready, _, _ = select.select(
+                    [output], [], [], self.LOST_AFTER
+                )
+
+                new = os.read(output.fileno(), 65536) if ready else b""
+
+                if not new:
+                    break
+
+                if not self.connected:
+                    print(f"[{NAME}] Using microphone: {device}")
+                    self.connected = True
+
+                data += new
+
+                with self.condition:
+
+                    while len(data) >= chunk_bytes:
+                        self.chunks.append(data[:chunk_bytes])
+                        data = data[chunk_bytes:]
+
+                    self.condition.notify()
+
+            return self.connected
+
+        finally:
+            self.connected = False
+            self._kill()
+            output.close()
 
 
 def get_db(block):
@@ -102,10 +246,10 @@ def get_db(block):
     return 20 * np.log10(rms) if rms > 0 else -100
 
 
-def record_until_silence(stream, should_stop=None):
+def record_until_silence(mic, should_stop=None):
     """
     Returns the recording, or None if should_stop() became true (text
-    was typed, which is answered first).
+    was typed, which is answered first) or the microphone was lost.
     """
 
     max_chunks = int(MAX_RECORD_SECONDS * RATE / CHUNK_SIZE)
@@ -119,7 +263,14 @@ def record_until_silence(stream, should_stop=None):
         if should_stop is not None and should_stop():
             return None
 
-        chunk = read_chunk(stream)
+        chunk = mic.read()
+
+        if chunk is None:
+
+            if not mic.connected:
+                return None
+
+            continue
 
         frames.append(chunk)
 

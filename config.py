@@ -107,10 +107,10 @@ CAMERA_DEVICE = (
 CAMERA_FALLBACK_INDEXES = list(range(0, 6))
 
 # Consecutive failed frame reads before the camera is reopened.
-CAMERA_RECONNECT_FAILURES = 15
+CAMERA_RECONNECT_FAILURES = 5
 
 # Seconds between attempts to reopen the camera.
-CAMERA_RECONNECT_DELAY = 2.0
+CAMERA_RECONNECT_DELAY = 0.5
 
 FRAME_WIDTH = 640
 FRAME_HEIGHT = 480

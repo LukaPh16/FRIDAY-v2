@@ -1,7 +1,12 @@
-import cv2
 import glob
 import json
 import os
+
+# Seconds before OpenCV gives up on a frame that doesn't come (its
+# default of 10 delays reconnecting). Must be set before it is loaded.
+os.environ.setdefault("OPENCV_VIDEOIO_V4L_SELECT_TIMEOUT", "3")
+
+import cv2
 import threading
 import numpy as np
 import time
@@ -39,6 +44,10 @@ DATABASE_FILE = os.path.join(BASE_DIR, "faces.json")
 # needs. Uncapped, it runs at full camera speed and speech stutters
 # (ALSA underruns).
 FACE_DETECTION_FPS = 10
+
+# A failed read that took this long (seconds) wasn't a hiccup: the
+# camera is gone.
+CAMERA_STALLED = 1.0
 
 # OpenCV cosine similarity threshold.
 FACE_THRESHOLD = 0.363
@@ -450,13 +459,31 @@ def wait_for_camera():
 
 
 def start_face_detection():
-    global face_count
-    global face_results
-    global latest_frame
+    """
+    Camera thread. Runs until stop_face_detection(); an unexpected error
+    restarts the camera instead of ending the thread.
+    """
 
     detector, recognizer = create_models()
 
     load_faces()
+
+    # Don't clear camera_stop_event here: a stop requested while
+    # the models were loading must not be lost.
+
+    while not camera_stop_event.is_set():
+
+        run_camera(detector, recognizer)
+
+        camera_stop_event.wait(CAMERA_RECONNECT_DELAY)
+
+
+def run_camera(detector, recognizer):
+    """Open the camera and process its frames."""
+
+    global face_count
+    global face_results
+    global latest_frame
 
     cap = open_camera()
 
@@ -478,9 +505,6 @@ def start_face_detection():
     print("Multiple-face recognition enabled.")
     print("Voice registration is enabled.")
     print("===================================\n")
-
-    # Don't clear camera_stop_event here: a stop requested while
-    # the models were loading must not be lost.
 
     interval = 1.0 / max(FACE_DETECTION_FPS, 0.1)
     stream_interval = 1.0 / max(STREAM_FPS, 0.1)
@@ -522,7 +546,11 @@ def start_face_detection():
                         f"\n[{NAME}] Warning: Could not read camera frame."
                     )
 
-                if read_failures >= CAMERA_RECONNECT_FAILURES:
+                stalled = (
+                    time.monotonic() - loop_started > CAMERA_STALLED
+                )
+
+                if stalled or read_failures >= CAMERA_RECONNECT_FAILURES:
 
                     cap.release()
                     cap = None
@@ -667,14 +695,14 @@ def start_face_detection():
         print(f"\n[{NAME}] Camera error: {error}")
 
     finally:
-        camera_stop_event.set()
-
         if cap is not None:
             cap.release()
 
         clear_vision_state()
 
-        print(f"\n[{NAME}] Vision system stopped.")
+        if camera_stop_event.is_set():
+            print(f"\n[{NAME}] Vision system stopped.")
+
 
 if __name__ == "__main__":
     start_face_detection()

@@ -1,0 +1,10 @@
+[Unit]
+Description=Restart the USB controller when it crashes
+
+[Service]
+ExecStart=/usr/local/sbin/jarvis-usb-recover
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
