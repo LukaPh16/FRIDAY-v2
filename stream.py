@@ -139,8 +139,8 @@ def measured_fps():
 
 def wait_for_frame(last_id, timeout=None):
     """
-    Wait for a frame newer than last_id. Returns (frame id, frame), or
-    None on timeout or shutdown.
+    Wait for a frame newer than last_id. Returns (frame id, frame,
+    time), or None on timeout or shutdown.
     """
 
     with frame_condition:
@@ -153,7 +153,7 @@ def wait_for_frame(last_id, timeout=None):
         if stopping or not ready:
             return None
 
-        return current_frame_id, current_frame
+        return current_frame_id, current_frame, frame_times[-1]
 
 
 @contextmanager
@@ -219,6 +219,56 @@ def draw_box(image, box, color, label, detail):
     )
 
 
+def center_box(box):
+    """(x, y, w, h) -> array of center x, center y, w, h."""
+
+    x, y, w, h = box
+
+    return np.array([x + w / 2, y + h / 2, w, h], float)
+
+
+def corner_box(box):
+    """The reverse of center_box(), in whole pixels."""
+
+    center_x, center_y, w, h = box
+
+    return (
+        int(round(center_x - w / 2)),
+        int(round(center_y - h / 2)),
+        int(round(w)),
+        int(round(h))
+    )
+
+
+def match_boxes(boxes, tracked, labels=None, tracked_labels=None):
+    """
+    Pair new boxes with tracked ones (center_box() format), nearest
+    first and only with the same label. Returns {new: tracked} indexes.
+    """
+
+    pairs = []
+
+    for i, box in enumerate(boxes):
+        for j, other in enumerate(tracked):
+
+            if labels and labels[i] != tracked_labels[j]:
+                continue
+
+            distance = np.hypot(*(box[:2] - other[:2]))
+
+            # Further than this it is something else.
+            if distance <= 1.5 * max(*box[2:], *other[2:]):
+                pairs.append((distance, i, j))
+
+    matches = {}
+
+    for _, i, j in sorted(pairs):
+        if i not in matches and j not in matches.values():
+            matches[i] = j
+
+    return matches
+
+
 class BoxSmoother:
     """
     Makes boxes glide between detections, which come less often than
@@ -249,11 +299,8 @@ class BoxSmoother:
         self.tracks = []
         self.updated = 0.0
 
-    def update(self, items, box_key, label_key=None, now=None):
-        """
-        Take the latest detections and return [(item, box)] to draw.
-        With label_key, only boxes with the same label are matched.
-        """
+    def update(self, items, box_key, now=None):
+        """Take the latest detections, return [(item, box)] to draw."""
 
         now = time.monotonic() if now is None else now
         elapsed = now - self.updated
@@ -262,7 +309,7 @@ class BoxSmoother:
         if elapsed > self.RESET_AFTER:
             self.tracks = []
 
-        self._match(items, box_key, label_key, now)
+        self._match(items, box_key, now)
 
         self.tracks = [
             track for track in self.tracks
@@ -288,52 +335,18 @@ class BoxSmoother:
 
             track["shown"] += (target - track["shown"]) * ease
 
-            center_x, center_y, w, h = track["shown"]
-
-            drawn.append((track["item"], (
-                int(round(center_x - w / 2)),
-                int(round(center_y - h / 2)),
-                int(round(w)),
-                int(round(h))
-            )))
+            drawn.append((track["item"], corner_box(track["shown"])))
 
         return drawn
 
-    def _match(self, items, box_key, label_key, now):
-        """Pair detections with tracks, nearest first."""
+    def _match(self, items, box_key, now):
+        """Hand each detection to the track it belongs to."""
 
-        boxes = []
+        boxes = [center_box(item[box_key]) for item in items]
 
-        for item in items:
-            x, y, w, h = item[box_key]
-            boxes.append(np.array([x + w / 2, y + h / 2, w, h], float))
+        matches = match_boxes(boxes, [t["box"] for t in self.tracks])
 
-        pairs = []
-
-        for i, box in enumerate(boxes):
-            for j, track in enumerate(self.tracks):
-
-                if label_key and (
-                    items[i][label_key] != track["item"][label_key]
-                ):
-                    continue
-
-                distance = np.hypot(*(box[:2] - track["box"][:2]))
-
-                # Further than this it is something else.
-                if distance <= 1.5 * max(*box[2:], *track["box"][2:]):
-                    pairs.append((distance, i, j))
-
-        used_items = set()
-        used_tracks = set()
-
-        for _, i, j in sorted(pairs):
-
-            if i in used_items or j in used_tracks:
-                continue
-
-            used_items.add(i)
-            used_tracks.add(j)
+        for i, j in matches.items():
 
             track = self.tracks[j]
             track["item"] = items[i]
@@ -353,7 +366,7 @@ class BoxSmoother:
                 track["moved"] = now
 
         for i, box in enumerate(boxes):
-            if i not in used_items:
+            if i not in matches:
                 self.tracks.append({
                     "item": items[i],
                     "box": box,
@@ -364,21 +377,188 @@ class BoxSmoother:
                 })
 
 
-# Faces are detected 10 times per second, objects 3 times. Only used
-# while holding encode_locks[True], so never by two threads at once.
+class ObjectTracker:
+    """
+    Keeps object boxes on their objects between YOLO results, which are
+    few and already old when they arrive. The picture itself is followed
+    from frame to frame (optical flow), so a box moves in the same frame
+    as its object. A new YOLO result is first moved along the recent
+    frames, from the one YOLO saw to the current one.
+
+    Boxes and frames are unmirrored. Only the drawing is affected.
+    """
+
+    # Motion is measured on a frame this much smaller.
+    SHRINK = 0.5
+
+    # Easing time for the small corrections when YOLO reports again.
+    GLIDE = 0.08
+
+    # Keep a box this long after YOLO stops reporting it.
+    HOLD = 0.7
+
+    # Start over after this long without drawing (nobody watched).
+    RESET_AFTER = 0.5
+
+    # Fewer usable points than this say nothing reliable.
+    MIN_POINTS = 4
+
+    def __init__(self):
+
+        # Recent (time, small gray frame), about the last 1.3 seconds.
+        self.frames = deque(maxlen=20)
+        self.tracks = []
+        self.last_detection = None
+
+    def update(self, items, frame, now):
+        """
+        items are detections with "box", "label" and "time" (when their
+        frame was taken), frame is the picture being drawn and now its
+        time. Returns [(item, box)] to draw.
+        """
+
+        if self.frames and now - self.frames[-1][0] > self.RESET_AFTER:
+            self.frames.clear()
+            self.tracks = []
+            self.last_detection = None
+
+        small = cv2.resize(
+            frame, None, fx=self.SHRINK, fy=self.SHRINK,
+            interpolation=cv2.INTER_AREA
+        )
+        small = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+
+        elapsed = now - self.frames[-1][0] if self.frames else 0.0
+
+        if self.frames:
+            for track in self.tracks:
+                move = self._motion(self.frames[-1][1], small, track["box"])
+                track["box"][:2] += move
+                track["shown"][:2] += move
+
+        self.frames.append((now, small))
+
+        if items and items[0]["time"] != self.last_detection:
+            self.last_detection = items[0]["time"]
+            self._new_detection(items)
+
+        for track in self.tracks:
+            if items and track["item"]["time"] == self.last_detection:
+                track["seen"] = now
+
+        self.tracks = [
+            track for track in self.tracks
+            if now - track["seen"] <= self.HOLD
+        ]
+
+        ease = 1.0 - np.exp(-elapsed / self.GLIDE)
+
+        for track in self.tracks:
+            track["shown"] += (track["box"] - track["shown"]) * ease
+
+        return [
+            (track["item"], corner_box(track["shown"]))
+            for track in self.tracks
+        ]
+
+    def _new_detection(self, items):
+
+        boxes = [self._catch_up(item) for item in items]
+
+        matches = match_boxes(
+            boxes,
+            [track["box"] for track in self.tracks],
+            [item["label"] for item in items],
+            [track["item"]["label"] for track in self.tracks]
+        )
+
+        for i, box in enumerate(boxes):
+
+            if i in matches:
+                track = self.tracks[matches[i]]
+                track["item"] = items[i]
+                track["box"] = box
+            else:
+                self.tracks.append({
+                    "item": items[i],
+                    "box": box,
+                    "shown": box.copy(),
+                    "seen": self.frames[-1][0],
+                })
+
+    def _catch_up(self, item):
+        """Move a detection from its own frame to the newest one."""
+
+        box = center_box(item["box"])
+
+        # From the last frame that isn't newer than the detection's.
+        start = 0
+
+        for i, (taken, _) in enumerate(self.frames):
+            if taken <= item["time"]:
+                start = i
+
+        frames = [small for _, small in self.frames][start:]
+
+        for before, after in zip(frames, frames[1:]):
+            box[:2] += self._motion(before, after, box)
+
+        return box
+
+    def _motion(self, before, after, box):
+        """How far the content of box moved between two small frames."""
+
+        still = np.zeros(2)
+
+        height, width = before.shape
+        x, y, w, h = corner_box(box * self.SHRINK)
+
+        left, top = max(x, 0), max(y, 0)
+        right, bottom = min(x + w, width), min(y + h, height)
+
+        if right - left < 8 or bottom - top < 8:
+            return still
+
+        points = cv2.goodFeaturesToTrack(
+            before[top:bottom, left:right], 40, 0.02, 4
+        )
+
+        if points is None or len(points) < self.MIN_POINTS:
+            return still
+
+        points += np.array([left, top], np.float32)
+
+        moved, found, _ = cv2.calcOpticalFlowPyrLK(
+            before, after, points, None, winSize=(15, 15), maxLevel=3
+        )
+
+        moves = (moved - points)[found.ravel() == 1].reshape(-1, 2)
+
+        if len(moves) < self.MIN_POINTS:
+            return still
+
+        # The median ignores stray points and bits of background.
+        return np.median(moves, axis=0) / self.SHRINK
+
+
+# Only used while holding encode_locks[True], so never by two threads at
+# once. Faces are detected 10 times per second, which needs less help.
 face_smoother = BoxSmoother(glide=0.08, predict=0.16, hold=0.3)
-object_smoother = BoxSmoother(glide=0.15, predict=0.42, hold=0.7)
+object_tracker = ObjectTracker()
 
 
-def draw_overlay(image, mirrored):
-    """Draw faces, objects and the status line onto image."""
+def draw_overlay(image, frame, frame_time, mirrored):
+    """
+    Draw faces, objects and the status line onto image, which shows
+    the camera frame taken at frame_time.
+    """
 
     width = image.shape[1]
 
     objects = (get_objects() if get_objects else None) or []
     faces = get_faces() if get_faces else []
 
-    for item, box in object_smoother.update(objects, "box", "label"):
+    for item, box in object_tracker.update(objects, frame, frame_time):
         draw_box(
             image,
             object_box(box, width, mirrored),
@@ -408,7 +588,7 @@ def draw_overlay(image, mirrored):
     draw_text(image, status, 8, 20, WHITE)
 
 
-def render_frame(frame, overlay):
+def render_frame(frame, frame_time, overlay):
     """The image to send. Never draws on the frame passed in."""
 
     # cv2.flip returns a new array.
@@ -420,12 +600,12 @@ def render_frame(frame, overlay):
         image = frame
 
     if overlay:
-        draw_overlay(image, STREAM_MIRROR)
+        draw_overlay(image, frame, frame_time, STREAM_MIRROR)
 
     return image
 
 
-def get_jpeg(frame_id, frame, overlay):
+def get_jpeg(frame_id, frame, frame_time, overlay):
     """
     JPEG of this frame, or of a newer one if another viewer already
     encoded it. Returns (frame id, bytes).
@@ -442,7 +622,7 @@ def get_jpeg(frame_id, frame, overlay):
 
         ok, buffer = cv2.imencode(
             ".jpg",
-            render_frame(frame, overlay),
+            render_frame(frame, frame_time, overlay),
             [cv2.IMWRITE_JPEG_QUALITY, STREAM_JPEG_QUALITY]
         )
 

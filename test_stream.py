@@ -33,7 +33,8 @@ FACES = [
 ]
 
 # As objects.py reports them: on the unmirrored frame.
-OBJECTS = [{"label": "cup", "confidence": 0.83, "box": SQUARE}]
+OBJECTS = [{"label": "cup", "confidence": 0.83, "box": SQUARE,
+            "time": 0.0}]
 
 results = []
 
@@ -208,8 +209,8 @@ def test_rendering():
 
         stream.STREAM_MIRROR = mirror
 
-        image = stream.render_frame(frame, True)
-        plain = stream.render_frame(frame, False)
+        image = stream.render_frame(frame, time.monotonic(), True)
+        plain = stream.render_frame(frame, time.monotonic(), False)
 
         # Bottom right corners, away from the labels.
         square_right = 600 if mirror else 120
@@ -228,11 +229,127 @@ def test_rendering():
     check("source frame is never drawn on", (frame == original).all())
 
 
-def simulate(smoother, detections_per_second, position, seconds=4.0):
+def moving_scene(position, phone_size=(80, 150)):
     """
-    Drive a smoother at 15 fps with a 100x100 box whose left edge is
-    position(t). Returns (raw x, smoothed x, true x) per frame.
+    Returns a function t -> frame: a mostly blank phone whose left edge
+    is at position(t), in front of a busy background.
     """
+
+    random = np.random.default_rng(1)
+
+    background = cv2.resize(
+        random.integers(0, 255, (48, 64, 3), np.uint8), (WIDTH, HEIGHT),
+        interpolation=cv2.INTER_CUBIC
+    )
+
+    w, h = phone_size
+    phone = np.full((h, w, 3), 25, np.uint8)
+    cv2.rectangle(phone, (3, 3), (w - 4, h - 4), (90, 90, 90), 2)
+    cv2.circle(phone, (18, 20), 8, (200, 200, 200), 2)
+    cv2.putText(phone, "12:30", (14, 75), stream.FONT, 0.5, (230,) * 3, 1)
+
+    def frame(t):
+        image = background.copy()
+        x = int(round(position(t)))
+        image[150:150 + h, x:x + w] = phone
+
+        # Camera noise.
+        noise = random.normal(0, 4, image.shape)
+
+        return np.clip(image + noise, 0, 255).astype(np.uint8)
+
+    return frame
+
+
+def simulate_objects(position, seconds=4.0, yolo_time=0.13):
+    """
+    ObjectTracker at 15 fps, with YOLO 3 times per second and results
+    that arrive late. Returns (raw x, drawn x, true x) per frame.
+    """
+
+    scene = moving_scene(position)
+    tracker = stream.ObjectTracker()
+
+    rows = []
+    running = None
+    latest = []
+    next_detection = 0.0
+
+    for i in range(int(seconds * 15)):
+        t = i / 15
+
+        if running and t >= running["time"] + yolo_time:
+            latest, running = [running], None
+
+        if t >= next_detection - 1e-9:
+            running = {"box": (round(position(t)), 150, 80, 150),
+                       "label": "cell phone", "time": t}
+            next_detection += 1 / 3
+
+        drawn = tracker.update(latest, scene(t), t)
+
+        if drawn:
+            rows.append((latest[0]["box"][0], drawn[0][1][0], position(t)))
+
+    return np.array(rows, float)
+
+
+def test_object_tracking():
+
+    def follow(name, position, limit):
+        raw, drawn, true = simulate_objects(position).T
+
+        before = np.abs(raw - true)
+        after = np.abs(drawn - true)
+
+        check(f"object tracking: {name}",
+              after.mean() <= limit and after.max() <= limit * 3,
+              f"average distance {before.mean():.0f} -> "
+              f"{after.mean():.1f} px, worst {before.max():.0f} -> "
+              f"{after.max():.0f} px")
+
+    follow("phone moved side to side",
+           lambda t: 280 + 150 * np.sin(1.5 * t), 5)
+    follow("phone moved fast",
+           lambda t: 280 + 200 * np.sin(3 * t), 8)
+    follow("sudden stop, no overshoot",
+           lambda t: 100 + 250 * min(t, 1.5), 5)
+    follow("phone held still", lambda t: 280, 1.5)
+
+    frame = moving_scene(lambda t: 280)(0)
+
+    def cup(x, taken, label="cup"):
+        return {"box": (x, 100, 50, 50), "label": label, "time": taken}
+
+    tracker = stream.ObjectTracker()
+
+    def update(items, now):
+        return [
+            (item["label"], round(box[0] / 10) * 10)
+            for item, box in tracker.update(items, frame, now)
+        ]
+
+    check("first detection is drawn in place",
+          update([cup(100, 9.9), cup(400, 9.9)], 10.0)
+          == [("cup", 100), ("cup", 400)])
+    check("a missed detection doesn't blink",
+          update([cup(100, 10.2)], 10.3) == [("cup", 100), ("cup", 400)])
+    update([cup(100, 10.5)], 10.6)
+    check("a box that is gone disappears",
+          update([cup(100, 10.5)], 10.9) == [("cup", 100)])
+    check("a different label is a new box, not a moved one",
+          ("book", 130) in update([cup(130, 11.0, "book")], 11.1))
+    check("no gliding from old positions after a pause",
+          update([cup(200, 19.9)], 20.0) == [("cup", 200)])
+    check("no objects, no boxes",
+          stream.ObjectTracker().update([], frame, 1.0) == [])
+
+
+def simulate_faces(position, seconds=4.0):
+    """BoxSmoother for faces at 15 fps, 10 detections per second."""
+
+    like = stream.face_smoother
+    smoother = stream.BoxSmoother(like.glide, like.predict, like.hold)
 
     rows = []
     detected = None
@@ -242,71 +359,36 @@ def simulate(smoother, detections_per_second, position, seconds=4.0):
         t = i / 15
 
         if t >= next_detection - 1e-9:
-            detected = {"box": (round(position(t)), 100, 100, 100),
-                        "label": "cup"}
-            next_detection += 1 / detections_per_second
+            detected = {"bbox": (round(position(t)), 100, 100, 100)}
+            next_detection += 0.1
 
-        [(_, box)] = smoother.update([detected], "box", "label", 1000 + t)
-        rows.append((detected["box"][0], box[0], position(t)))
+        [(_, box)] = smoother.update([detected], "bbox", 1000 + t)
+        rows.append((detected["bbox"][0], box[0], position(t)))
 
     return np.array(rows, float)
 
 
-def test_smoothing():
-    for name, like, rate in (("faces", stream.face_smoother, 10),
-                             ("objects", stream.object_smoother, 3)):
+def test_face_smoothing():
 
-        def new():
-            return stream.BoxSmoother(like.glide, like.predict, like.hold)
+    raw, smooth, true = simulate_faces(
+        lambda t: 300 + 150 * np.sin(1.5 * t)
+    )[15:].T
 
-        # Side to side, as someone moving in front of the camera.
-        rows = simulate(
-            new(), rate, lambda t: 300 + 150 * np.sin(1.5 * t)
-        )[15:]
+    raw_jump = np.abs(np.diff(raw)).max()
+    jump = np.abs(np.diff(smooth)).max()
 
-        raw, smooth, true = rows.T
+    check("faces: moving box makes smaller jumps",
+          jump < raw_jump * 0.75,
+          f"largest step {raw_jump:.0f} -> {jump:.0f} px")
+    check("faces: box stays close",
+          np.abs(smooth - true).mean() <= 10,
+          f"average distance {np.abs(smooth - true).mean():.0f} px")
 
-        raw_jump = np.abs(np.diff(raw)).max()
-        jump = np.abs(np.diff(smooth)).max()
-        raw_error = np.abs(raw - true).mean()
-        error = np.abs(smooth - true).mean()
+    smooth = simulate_faces(lambda t: 100 + 150 * min(t, 1))[:, 1]
 
-        check(f"{name}: moving box makes smaller jumps",
-              jump < raw_jump * 0.75,
-              f"largest step {raw_jump:.0f} -> {jump:.0f} px")
-        check(f"{name}: box doesn't trail much more than without",
-              error <= raw_error + 10,
-              f"average distance from object {raw_error:.0f} -> "
-              f"{error:.0f} px")
-
-        # Moves, then stops dead after one second.
-        smooth = simulate(new(), rate, lambda t: 100 + 150 * min(t, 1))[:, 1]
-
-        check(f"{name}: settles on the object after it stops",
-              abs(smooth[-1] - 250) <= 1 and smooth.max() <= 250 + 30,
-              f"overshoot {smooth.max() - 250:.0f} px")
-
-    def cup(x, label="cup"):
-        return {"box": (x, 100, 50, 50), "label": label}
-
-    smoother = stream.BoxSmoother(0.1, 0.3, 0.5)
-
-    def update(items, now):
-        return [
-            (item["label"], box[0])
-            for item, box in smoother.update(items, "box", "label", now)
-        ]
-
-    check("first detection is drawn exactly",
-          update([cup(100), cup(400)], 10.0) == [("cup", 100), ("cup", 400)])
-    check("a missed detection doesn't blink",
-          update([cup(100)], 10.2) == [("cup", 100), ("cup", 400)])
-    check("a box that is gone disappears",
-          update([cup(100)], 10.6) == [("cup", 100)])
-    check("a different label is a new box, not a moved one",
-          ("book", 130) in update([cup(130, "book")], 10.7))
-    check("no gliding from old positions after a pause",
-          update([cup(130)], 20.0) == [("cup", 130)])
+    check("faces: settles after a sudden stop",
+          abs(smooth[-1] - 250) <= 1 and smooth.max() <= 250 + 30,
+          f"overshoot {smooth.max() - 250:.0f} px")
 
 
 def test_server():
@@ -526,7 +608,8 @@ if __name__ == "__main__":
     stream.get_objects = lambda: OBJECTS
 
     test_rendering()
-    test_smoothing()
+    test_object_tracking()
+    test_face_smoothing()
 
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))

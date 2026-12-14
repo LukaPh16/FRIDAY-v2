@@ -409,6 +409,12 @@ def start_object_detection():
             if frame is not None:
                 try:
                     detections = detect_object_boxes(frame)
+
+                    # The live view needs to know how old the boxes
+                    # are.
+                    for item in detections:
+                        item["time"] = started
+
                     counts = count_objects(labels_only(detections))
 
                     with object_lock:
@@ -463,8 +469,9 @@ def get_object_counts():
 
 def get_object_detections():
     """
-    Return the latest detections (detect_object_boxes() format), or
-    an empty list if they are missing or older than MAX_RESULT_AGE.
+    Return the latest detections (detect_object_boxes() format plus
+    "time", the time.monotonic() of their frame), or an empty list if
+    they are missing or older than MAX_RESULT_AGE.
     """
 
     with object_lock:
