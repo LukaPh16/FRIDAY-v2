@@ -22,6 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 import cv2
+import numpy as np
 
 from config import (
     NAME,
@@ -218,24 +219,180 @@ def draw_box(image, box, color, label, detail):
     )
 
 
+class BoxSmoother:
+    """
+    Makes boxes glide between detections, which come less often than
+    video frames. Each box is tracked: it keeps moving the way it was
+    going until the next detection, and eases toward that position
+    instead of jumping. Only the drawing is affected.
+
+    glide:   easing time in seconds. Higher = smoother, but the box
+             trails more behind a moving object.
+    predict: how long to keep moving after a detection. A bit more
+             than the time between two detections.
+    hold:    how long to keep a box that is no longer detected, so one
+             missed detection doesn't make it blink.
+    """
+
+    # Start over after this long without drawing (nobody watched).
+    RESET_AFTER = 0.5
+
+    # How much of the measured speed to use. Higher trails less behind
+    # a moving object, but overshoots more when it suddenly stops.
+    LEAD = 0.5
+
+    def __init__(self, glide, predict, hold):
+
+        self.glide = glide
+        self.predict = predict
+        self.hold = hold
+        self.tracks = []
+        self.updated = 0.0
+
+    def update(self, items, box_key, label_key=None, now=None):
+        """
+        Take the latest detections and return [(item, box)] to draw.
+        With label_key, only boxes with the same label are matched.
+        """
+
+        now = time.monotonic() if now is None else now
+        elapsed = now - self.updated
+        self.updated = now
+
+        if elapsed > self.RESET_AFTER:
+            self.tracks = []
+
+        self._match(items, box_key, label_key, now)
+
+        self.tracks = [
+            track for track in self.tracks
+            if now - track["seen"] <= self.hold
+        ]
+
+        ease = 1.0 - np.exp(-elapsed / self.glide)
+
+        drawn = []
+
+        for track in self.tracks:
+
+            # A moving object gives a different box every time. Still
+            # the same one means it stopped (or detection is paused).
+            if now - track["moved"] > self.predict:
+                track["speed"] = np.zeros(2)
+
+            # Aiming ahead by the easing time makes up for its delay.
+            target = track["box"].copy()
+            target[:2] += self.LEAD * track["speed"] * (
+                now - track["moved"] + self.glide
+            )
+
+            track["shown"] += (target - track["shown"]) * ease
+
+            center_x, center_y, w, h = track["shown"]
+
+            drawn.append((track["item"], (
+                int(round(center_x - w / 2)),
+                int(round(center_y - h / 2)),
+                int(round(w)),
+                int(round(h))
+            )))
+
+        return drawn
+
+    def _match(self, items, box_key, label_key, now):
+        """Pair detections with tracks, nearest first."""
+
+        boxes = []
+
+        for item in items:
+            x, y, w, h = item[box_key]
+            boxes.append(np.array([x + w / 2, y + h / 2, w, h], float))
+
+        pairs = []
+
+        for i, box in enumerate(boxes):
+            for j, track in enumerate(self.tracks):
+
+                if label_key and (
+                    items[i][label_key] != track["item"][label_key]
+                ):
+                    continue
+
+                distance = np.hypot(*(box[:2] - track["box"][:2]))
+
+                # Further than this it is something else.
+                if distance <= 1.5 * max(*box[2:], *track["box"][2:]):
+                    pairs.append((distance, i, j))
+
+        used_items = set()
+        used_tracks = set()
+
+        for _, i, j in sorted(pairs):
+
+            if i in used_items or j in used_tracks:
+                continue
+
+            used_items.add(i)
+            used_tracks.add(j)
+
+            track = self.tracks[j]
+            track["item"] = items[i]
+            track["seen"] = now
+
+            # The same box again means no new detection yet.
+            if not np.array_equal(boxes[i], track["box"]):
+
+                speed = (
+                    (boxes[i][:2] - track["box"][:2])
+                    / max(now - track["moved"], 0.03)
+                )
+
+                # Averaged, so detection jitter isn't amplified.
+                track["speed"] = (track["speed"] + speed) / 2
+                track["box"] = boxes[i]
+                track["moved"] = now
+
+        for i, box in enumerate(boxes):
+            if i not in used_items:
+                self.tracks.append({
+                    "item": items[i],
+                    "box": box,
+                    "shown": box.copy(),
+                    "speed": np.zeros(2),
+                    "moved": now,
+                    "seen": now,
+                })
+
+
+# Faces are detected 10 times per second, objects 3 times. Only used
+# while holding encode_locks[True], so never by two threads at once.
+face_smoother = BoxSmoother(glide=0.08, predict=0.16, hold=0.3)
+object_smoother = BoxSmoother(glide=0.15, predict=0.42, hold=0.7)
+
+
 def draw_overlay(image, mirrored):
     """Draw faces, objects and the status line onto image."""
 
     width = image.shape[1]
 
-    for item in (get_objects() if get_objects else None) or []:
+    objects = (get_objects() if get_objects else None) or []
+    faces = get_faces() if get_faces else []
+
+    for item, box in object_smoother.update(objects, "box", "label"):
         draw_box(
             image,
-            object_box(item["box"], width, mirrored),
+            object_box(box, width, mirrored),
             BLUE,
             item["label"],
             f"{item['confidence']:.2f}"
         )
 
-    for face in get_faces() if get_faces else []:
+    # Not matched by name: a face can switch between its name and
+    # "Unknown" while staying the same box.
+    for face, box in face_smoother.update(faces, "bbox"):
         draw_box(
             image,
-            face_box(face["bbox"], width, mirrored),
+            face_box(box, width, mirrored),
             GREEN if face["recognized"] else RED,
             face["name"],
             f"{face['similarity']:.2f}"
