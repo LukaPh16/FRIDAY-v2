@@ -11,6 +11,7 @@ from config import (
     RATE,
     TARGET_RATE,
     CHUNK_SIZE,
+    MIN_VOLUME,
     SILENCE_THRESHOLD,
     SILENCE_LIMIT,
     MAX_RECORD_SECONDS,
@@ -20,6 +21,7 @@ from config import (
     WHISPER_NO_SPEECH_THRESHOLD,
     WHISPER_MIN_AVG_LOGPROB
 )
+from ui import show_mic_level
 
 
 def load_whisper():
@@ -100,7 +102,11 @@ def get_db(block):
     return 20 * np.log10(rms) if rms > 0 else -100
 
 
-def record_until_silence(stream):
+def record_until_silence(stream, should_stop=None):
+    """
+    Returns the recording, or None if should_stop() became true (text
+    was typed, which is answered first).
+    """
 
     max_chunks = int(MAX_RECORD_SECONDS * RATE / CHUNK_SIZE)
 
@@ -110,11 +116,16 @@ def record_until_silence(stream):
 
     while True:
 
+        if should_stop is not None and should_stop():
+            return None
+
         chunk = read_chunk(stream)
 
         frames.append(chunk)
 
         db = get_db(chunk)
+
+        show_mic_level(db, MIN_VOLUME)
 
         if db < SILENCE_THRESHOLD:
 

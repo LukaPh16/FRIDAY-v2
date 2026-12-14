@@ -114,3 +114,13 @@ CAMERA_RECONNECT_DELAY = 2.0
 
 FRAME_WIDTH = 640
 FRAME_HEIGHT = 480
+
+# Live camera view in the browser (see README, "Live camera view")
+STREAM_ENABLED = True
+STREAM_BIND = "192.168.55.1"  # USB-C cable only; "0.0.0.0" = all networks
+STREAM_PORT = 8080
+STREAM_PASSWORD = ""          # empty = no password
+STREAM_FPS = 15               # max frames per second sent to viewers
+STREAM_JPEG_QUALITY = 75
+STREAM_OVERLAY = True         # default overlay on/off
+STREAM_MIRROR = True          # show mirrored like a selfie view

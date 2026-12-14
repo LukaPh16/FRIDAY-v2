@@ -18,11 +18,12 @@ from audio_input import (
 from camera import (
     start_face_detection,
     stop_face_detection,
+    get_face_results,
     register_person_by_name,
     vision_pause_event
 )
 from commands import route_command
-from config import NAME, CALLNAME, MIN_VOLUME
+from config import NAME, CALLNAME, MIN_VOLUME, STREAM_ENABLED, WAKEWORD
 from intent import (
     split_wakeword,
     is_goodbye,
@@ -35,9 +36,12 @@ from llm import warmup_ollama, ask_ai, add_to_history
 from objects import (
     load_object_detector,
     start_object_detection,
-    stop_object_detection
+    stop_object_detection,
+    get_object_detections
 )
+from stream import start_stream_server, stop_stream_server
 from tts import load_voice, TTSEngine
+from ui import ui, show_mic_level
 
 
 class Resources:
@@ -93,6 +97,14 @@ def start_up(res):
 
     res.camera_thread.start()
 
+    if STREAM_ENABLED:
+
+        start_stream_server(
+            faces=get_face_results,
+            objects=get_object_detections,
+            state=lambda: res.arduino.mode
+        )
+
     # Without YOLO, JARVIS keeps working and says detection
     # isn't available.
     if object_detection_ready:
@@ -127,6 +139,12 @@ def cleanup(res):
 
         except Exception as e:
             print(f"[{NAME}] Object detection cleanup error:", e)
+
+    # Disconnect live view viewers before their frames stop.
+    try:
+        stop_stream_server()
+    except Exception as e:
+        print(f"[{NAME}] Camera view cleanup error:", e)
 
     # 1. Stop the camera thread.
     if res.camera_thread is not None:
@@ -205,6 +223,17 @@ def go_idle(arduino, mode):
         arduino.set_mode("IDLE")
 
 
+def clean_voice(text):
+
+    return re.sub(r"[.!?,]", "", text.lower()).strip()
+
+
+def clean_typed(text):
+    """Like clean_voice(), but keeps "3.5" and "example.com" whole."""
+
+    return re.sub(r"[.!?,]+(?=\s|$)", "", text.lower()).strip()
+
+
 def main(model, arduino, stream, tts):
 
     mode = "WAKE"
@@ -219,44 +248,63 @@ def main(model, arduino, stream, tts):
 
     while True:
 
-        data = read_chunk(stream)
+        # Typed text goes first and never needs the wake word.
+        typed_text = ui.get_text()
 
-        db = get_db(data)
+        typed = typed_text is not None
 
-        print(
-            f"Volume: {db:6.2f} dB   ",
-            end="\r",
-            flush=True
-        )
+        if typed:
 
-        if db <= MIN_VOLUME:
-            continue
+            arduino.set_mode("THINK")
 
-        arduino.set_mode("LISTEN")
+            raw_input = typed_text
 
-        print(f"\n[{NAME}] Speaking detected...")
+            user_input = clean_typed(raw_input)
 
-        audio_data = record_until_silence(stream)
+            print("[You typed]:", raw_input)
 
-        arduino.set_mode("THINK")
+        else:
 
-        print(f"[{NAME}] Processing...")
+            data = read_chunk(stream)
 
-        raw_input = transcribe(model, audio_data)
+            db = get_db(data)
 
-        # Strip punctuation in every mode so commands like
-        # "Goodbye." match the same way they do in WAKE mode.
-        user_input = re.sub(
-            r"[.!?,]",
-            "",
-            raw_input.lower()
-        ).strip()
+            show_mic_level(db, MIN_VOLUME)
 
-        print("[You]:", raw_input)
+            if db <= MIN_VOLUME:
+                continue
+
+            arduino.set_mode("LISTEN")
+
+            print(f"[{NAME}] Speaking detected...")
+
+            # Typing something stops the recording, so noise in the
+            # room (or of the keyboard) doesn't delay the answer.
+            audio_data = record_until_silence(stream, ui.has_text)
+
+            if audio_data is None:
+                continue
+
+            arduino.set_mode("THINK")
+
+            print(f"[{NAME}] Processing...")
+
+            raw_input = transcribe(model, audio_data)
+
+            # Strip punctuation in every mode so commands like
+            # "Goodbye." match the same way they do in WAKE mode.
+            user_input = clean_voice(raw_input)
+
+            print("[You]:", raw_input)
 
         # The wake word at the start, after an optional greeting:
         # "jarvis ...", "hey jarvis ...", "ok jarvis ...".
         wake_heard, after_wake = split_wakeword(user_input)
+
+        # Typed words aren't misheard: "travis is my friend" is about
+        # Travis.
+        if typed and WAKEWORD not in user_input.split()[:3]:
+            wake_heard, after_wake = False, user_input
 
         # Whether JARVIS is being spoken to right now. The broader
         # mode phrases ("stay awake", "go to sleep") only count then,
@@ -264,7 +312,8 @@ def main(model, arduino, stream, tts):
         # "always listen" / "be quiet" work without the wake word, as
         # before.
         addressed = (
-            mode == "ALWAYS"
+            typed
+            or mode == "ALWAYS"
             or waiting_for_command
             or wake_heard
         )
@@ -318,6 +367,8 @@ def main(model, arduino, stream, tts):
                     f"I didn't catch the name, {CALLNAME}. "
                     "Please say it again."
                 )
+
+                print(f"{NAME}: {reply}")
 
                 arduino.set_mode("TALK")
 
@@ -411,7 +462,15 @@ def main(model, arduino, stream, tts):
 
             continue
 
-        if mode == "WAKE":
+        if typed and (after_wake or not wake_heard):
+
+            # Straight to the command, in every mode.
+            waiting_for_command = False
+
+            if wake_heard:
+                user_input = after_wake
+
+        elif mode == "WAKE":
 
             if waiting_for_command:
 
@@ -450,7 +509,8 @@ def main(model, arduino, stream, tts):
             # "jarvis, what time is it" in always-listen mode.
             user_input = after_wake
 
-        print("[You said]:", user_input)
+        if not typed:
+            print("[You said]:", user_input)
 
         if not user_input:
 
@@ -499,6 +559,8 @@ if __name__ == "__main__":
     res = Resources()
 
     try:
+        ui.start()
+
         start_up(res)
 
         main(res.model, res.arduino, res.stream, res.tts)
@@ -511,6 +573,10 @@ if __name__ == "__main__":
         raise
 
     finally:
-        cleanup(res)
+        try:
+            cleanup(res)
 
-        print(f"[{NAME}] Shutdown complete.")
+            print(f"[{NAME}] Shutdown complete.")
+
+        finally:
+            ui.close()

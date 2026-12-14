@@ -122,6 +122,10 @@ object_lock = threading.Lock()
 object_counts = None
 object_counts_time = 0.0
 
+# The detections behind object_counts, with boxes (see
+# detect_object_boxes()). Same lock and age limit.
+object_detections = []
+
 # Signals the object detection thread to stop.
 object_stop_event = threading.Event()
 
@@ -214,6 +218,23 @@ def preprocess(frame):
     return np.ascontiguousarray(image)
 
 
+def scale_box(x, y, w, h, frame_width, frame_height):
+    """
+    YOLO input pixels -> frame pixels. preprocess() resizes without
+    letterboxing, so x and y scale separately.
+    """
+
+    scale_x = frame_width / input_width
+    scale_y = frame_height / input_height
+
+    return (
+        int(round(float(x) * scale_x)),
+        int(round(float(y) * scale_y)),
+        int(round(float(w) * scale_x)),
+        int(round(float(h) * scale_y))
+    )
+
+
 def detect_objects(frame):
     """
     Run YOLO on one BGR frame.
@@ -223,8 +244,29 @@ def detect_objects(frame):
         per instance after NMS.
     """
 
+    return labels_only(detect_object_boxes(frame))
+
+
+def labels_only(detections):
+    """detect_object_boxes() results -> [(label, confidence)]."""
+
+    return [
+        (item["label"], item["confidence"])
+        for item in detections
+    ]
+
+
+def detect_object_boxes(frame):
+    """
+    Like detect_objects(), but returns a list of
+    {"label", "confidence", "box"}, where box is (x, y, w, h) in
+    pixels of the frame passed in.
+    """
+
     if session is None:
         return []
+
+    frame_height, frame_width = frame.shape[:2]
 
     outputs = session.run(None, {input_name: preprocess(frame)})
 
@@ -278,9 +320,13 @@ def detect_objects(frame):
                 label = COCO_CLASSES[class_id]
 
                 if label in INDOOR_OBJECTS:
-                    detections.append(
-                        (label, float(confidences[idx]))
-                    )
+                    detections.append({
+                        "label": label,
+                        "confidence": float(confidences[idx]),
+                        "box": scale_box(
+                            *xywh[idx], frame_width, frame_height
+                        )
+                    })
 
     # Handle models exported with NMS:
     # rows formatted as x1, y1, x2, y2, confidence, class_id.
@@ -294,9 +340,16 @@ def detect_objects(frame):
                 and 0 <= class_id < len(COCO_CLASSES)
                 and COCO_CLASSES[class_id] in INDOOR_OBJECTS
             ):
-                detections.append(
-                    (COCO_CLASSES[class_id], confidence)
-                )
+                x1, y1, x2, y2 = row[:4]
+
+                detections.append({
+                    "label": COCO_CLASSES[class_id],
+                    "confidence": confidence,
+                    "box": scale_box(
+                        x1, y1, x2 - x1, y2 - y1,
+                        frame_width, frame_height
+                    )
+                })
 
     return detections
 
@@ -330,6 +383,7 @@ def start_object_detection():
 
     global object_counts
     global object_counts_time
+    global object_detections
 
     if session is None:
         return
@@ -354,10 +408,12 @@ def start_object_detection():
 
             if frame is not None:
                 try:
-                    counts = count_objects(detect_objects(frame))
+                    detections = detect_object_boxes(frame)
+                    counts = count_objects(labels_only(detections))
 
                     with object_lock:
                         object_counts = counts
+                        object_detections = detections
                         object_counts_time = time.monotonic()
 
                     last_error = None
@@ -380,6 +436,7 @@ def start_object_detection():
         with object_lock:
             object_counts = None
             object_counts_time = 0.0
+            object_detections = []
 
 
 def stop_object_detection():
@@ -402,6 +459,19 @@ def get_object_counts():
             return None
 
         return dict(object_counts)
+
+
+def get_object_detections():
+    """
+    Return the latest detections (detect_object_boxes() format), or
+    an empty list if they are missing or older than MAX_RESULT_AGE.
+    """
+
+    with object_lock:
+        if time.monotonic() - object_counts_time > MAX_RESULT_AGE:
+            return []
+
+        return list(object_detections)
 
 
 def count_word(count):

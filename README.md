@@ -7,6 +7,7 @@ Still a work in progress, so expect things to change.
 ## What it can do
 
 - Listens for the wake word "Jarvis", or always listens if you tell it to
+- Takes typed text too, without the wake word
 - Answers questions with a small local LLM (qwen2.5:0.5b through Ollama)
 - Talks back with Piper, using the Jarvis voice ([jgkawell/jarvis](https://huggingface.co/jgkawell/jarvis) on Hugging Face)
 - Learns faces by voice and recognizes people later
@@ -122,6 +123,37 @@ Then run:
 venv/bin/python main.py
 ```
 
+### Terminal and typing
+
+The terminal is split up so nothing overwrites anything: the log scrolls at the top, below it the mic level, the camera (face count) and the current state each have their own row, and the bottom row is for typing.
+
+Type a message and press Enter. Typed text never needs the wake word, and all the voice commands work. Replies are printed and spoken. While JARVIS is busy you can keep typing; messages are answered in order. If you press Enter while the mic is recording, that recording is dropped and your text is answered first. The arrow keys, Home/End, Ctrl+U (clear) and Ctrl+W (delete a word) work, and up/down bring back earlier messages.
+
+This needs a real terminal of at least 9 rows. If the output goes to a file or JARVIS runs as a service, it prints normally and only listens by voice.
+
+### Live camera view
+
+You can watch what JARVIS sees in a browser. Connect a laptop to the Jetson with a USB-C cable and open:
+
+```
+http://192.168.55.1:8080
+```
+
+This is the way with the lowest delay, and it works without Wi-Fi. By default the view is only reachable over the cable. The USB address appears when the cable is first plugged in after a boot, so plug it in before starting JARVIS; after that it can be unplugged and plugged back in.
+
+The link in the bottom right corner turns the overlay (face names, object boxes, current state) on and off. `/snapshot.jpg` gives a single picture. Add `?overlay=0` or `?overlay=1` to `/snapshot.jpg` or `/stream.mjpg` to choose.
+
+To also watch over Wi-Fi or Tailscale, change these in config.py:
+
+```
+STREAM_BIND = "0.0.0.0"
+STREAM_PASSWORD = "something long"
+```
+
+Always set a password in that case, otherwise anyone on those networks can watch your camera. The browser asks for it once; the user name is `jarvis`. The connection is plain HTTP, so on a Wi-Fi network you don't trust, use the Tailscale address (Tailscale encrypts it). JARVIS prints the addresses to open when it starts. config.py is in git, so don't push your password to GitHub.
+
+The other `STREAM_` settings in config.py set the port, frame rate, JPEG quality, mirroring and the default overlay. `STREAM_ENABLED = False` turns the live view off.
+
 Ctrl+C or "goodbye" to stop. memory.json and faces.json get created on their own.
 
 Settings like the assistant's name, the wake word, what it calls you, mic name and sensitivity, and the Arduino port are all in config.py.
@@ -132,13 +164,16 @@ Settings like the assistant's name, the wake word, what it calls you, mic name a
 - config.py: settings
 - audio_input.py: mic, recording and Whisper
 - tts.py: Piper voice output
+- ui.py: terminal layout and text input
 - llm.py: Ollama
 - commands.py: the built-in commands
 - memory.py: remember / recall
 - camera.py: webcam and face recognition
 - objects.py: YOLO object detection
+- stream.py: live camera view in the browser
 - arduino.py: serial connection to the Arduino
 - test_describe_scene.py: test for the "what do you see" sentences, no hardware needed
+- test_stream.py: test for the live camera view, no camera needed
 - camera_index_check.py: lists the cameras' permanent /dev/v4l/by-id names and which camera index works
 - drop_caches.sh: frees up RAM on the Jetson
 

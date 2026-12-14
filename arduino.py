@@ -4,6 +4,7 @@ import time
 import serial
 
 from config import NAME, ARDUINO_PORT, ARDUINO_BAUD
+from ui import ui
 
 # Seconds between attempts to reopen the Arduino after it is lost.
 RECONNECT_DELAY = 5.0
@@ -101,6 +102,8 @@ class Arduino:
             print(f"\n[{NAME}] LED: {mode}")
 
         self.mode = mode
+
+        ui.set_status("state", mode)
 
         if self.serial is None and not self._reconnect():
             return

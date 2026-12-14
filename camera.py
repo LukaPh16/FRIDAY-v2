@@ -14,7 +14,10 @@ from config import (
     CAMERA_RECONNECT_DELAY,
     FRAME_WIDTH,
     FRAME_HEIGHT,
+    STREAM_FPS,
 )
+from stream import has_viewers, publish_frame
+from ui import ui
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -347,6 +350,8 @@ def clear_vision_state():
         face_results = []
         latest_frame = None
 
+    ui.set_status("camera", "not available")
+
 
 def _camera_candidates():
     """
@@ -478,6 +483,11 @@ def start_face_detection():
     # the models were loading must not be lost.
 
     interval = 1.0 / max(FACE_DETECTION_FPS, 0.1)
+    stream_interval = 1.0 / max(STREAM_FPS, 0.1)
+
+    # When the next face detection is due. Only used while someone
+    # watches the live view and frames are read faster than this.
+    next_detection = 0.0
 
     # Consecutive failed reads; the warning is printed once per
     # outage, on the first one.
@@ -486,7 +496,12 @@ def start_face_detection():
     try:
         while not camera_stop_event.is_set():
 
-            if vision_pause_event.is_set():
+            # A viewer of the live view keeps frames coming while
+            # JARVIS speaks; detection stays paused.
+            viewing = has_viewers()
+            paused = vision_pause_event.is_set()
+
+            if paused and not viewing:
                 camera_stop_event.wait(0.05)
                 continue
 
@@ -538,6 +553,27 @@ def start_face_detection():
             # array, so this one is never modified afterwards.
             with state_lock:
                 latest_frame = frame
+
+            publish_frame(frame)
+
+            if viewing:
+
+                if paused or loop_started < next_detection:
+
+                    # This frame is only for the live view.
+                    elapsed = time.monotonic() - loop_started
+
+                    camera_stop_event.wait(
+                        max(0.0, stream_interval - elapsed)
+                    )
+                    continue
+
+                # Counting from the last due time keeps the average at
+                # FACE_DETECTION_FPS although frames come at other
+                # times.
+                next_detection = interval + max(
+                    next_detection, loop_started - interval
+                )
 
             # Mirror the camera image.
             frame = cv2.flip(frame, 1)
@@ -602,7 +638,7 @@ def start_face_detection():
             # Process registration using this frame's features.
             process_registration(current_features)
 
-            # Print status only when face information changes.
+            # Shown in its own row of the terminal (see ui.py).
             known_count = sum(
                 1
                 for result in current_results
@@ -611,18 +647,21 @@ def start_face_detection():
 
             unknown_count = len(current_results) - known_count
 
-            print(
-                f"\r[{NAME} Vision] Faces: {len(current_results)} | "
-                f"Known: {known_count} | Unknown: {unknown_count}",
-                end="",
-                flush=True
+            ui.set_status(
+                "camera",
+                f"Faces: {len(current_results)} | "
+                f"Known: {known_count} | Unknown: {unknown_count}"
             )
 
             # Wait out the rest of the frame interval. wait() wakes
             # up at once if shutdown is requested.
             elapsed = time.monotonic() - loop_started
 
-            camera_stop_event.wait(max(0.0, interval - elapsed))
+            loop_interval = (
+                min(interval, stream_interval) if viewing else interval
+            )
+
+            camera_stop_event.wait(max(0.0, loop_interval - elapsed))
 
     except Exception as error:
         print(f"\n[{NAME}] Camera error: {error}")
