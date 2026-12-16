@@ -73,13 +73,18 @@ def find_mic():
     except (OSError, subprocess.SubprocessError):
         return None
 
-    # card 2: Device [USB Composite Device], device 0: USB Audio [Audio]
+    # "Card: device", each part matched on its own, so "USB Composite
+    # Device: Audio" also finds a device ALSA calls "USB Audio".
+    want_card, _, want_name = MIC_NAME.lower().partition(":")
+    want_card, want_name = want_card.strip(), want_name.strip()
+
+    # card 0: Device [USB Composite Device], device 0: USB Audio [USB Audio]
     for card, card_name, device, name in re.findall(
         r"^card \d+: (\S+) \[(.*?)\], device (\d+): .*\[(.*?)\]$",
         listing,
         re.MULTILINE
     ):
-        if MIC_NAME.lower() in f"{card_name}: {name}".lower():
+        if want_card in card_name.lower() and want_name in name.lower():
             return f"plughw:CARD={card},DEV={device}"
 
     return None
@@ -169,10 +174,12 @@ class Microphone:
                 break
 
             if not warned:
-                print(f"[{NAME}] Microphone not available, reconnecting...")
+                print(
+                    f"[{NAME}] Microphone not available. It is used "
+                    "as soon as it is turned on."
+                )
                 warned = True
-
-            ui.set_status("mic", "not available, reconnecting...")
+                ui.set_status("mic", "off (turn it on to use it)")
 
             self.stop_event.wait(self.RECONNECT_DELAY)
 
@@ -214,6 +221,7 @@ class Microphone:
 
                 if not self.connected:
                     print(f"[{NAME}] Using microphone: {device}")
+                    ui.set_status("mic", "on")
                     self.connected = True
 
                 data += new

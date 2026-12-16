@@ -170,6 +170,22 @@ Always set a password in that case, otherwise anyone on those networks can watch
 
 The other `STREAM_` settings in config.py set the port, frame rate, JPEG quality, mirroring and the default overlay. `STREAM_ENABLED = False` turns the live view off.
 
+#### Open the camera view automatically
+
+`laptop/open_camera_view.py` runs on the laptop. It waits for JARVIS and opens the camera view in the browser as soon as JARVIS starts, and again every time JARVIS is restarted. It only needs Python 3, no packages. Copy it to the laptop and run:
+
+```
+python open_camera_view.py
+```
+
+For Wi-Fi or Tailscale, pass the address: `python open_camera_view.py http://IP:8080`.
+
+To have it running all the time, start it when you log in:
+
+- Windows: press Win+R, type `shell:startup`, and in that folder create `jarvis-view.bat` containing `start "" pythonw C:\path\to\open_camera_view.py` (pythonw runs it without a console window).
+- macOS: create `jarvis-view.command` containing `python3 /path/to/open_camera_view.py`, make it executable (`chmod +x jarvis-view.command`), and add it in System Settings > General > Login Items.
+- Linux: add `python3 /path/to/open_camera_view.py` to your desktop's Startup Applications.
+
 ## Files
 
 - main.py: startup, the main loop and cleanup
@@ -185,6 +201,7 @@ The other `STREAM_` settings in config.py set the port, frame rate, JPEG quality
 - objects.py: YOLO object detection
 - stream.py: live camera view in the browser
 - arduino.py: serial connection to the Arduino
+- laptop/open_camera_view.py: runs on the laptop and opens the camera view when JARVIS starts
 - test_describe_scene.py: test for the "what do you see" sentences, no hardware needed
 - test_stream.py: test for the live camera view, no camera needed
 - test_recovery.py: test for losing USB devices, typing and Ctrl+C, no hardware needed
