@@ -45,6 +45,18 @@ cusparselt-local-tegra-repo-ubuntu2204-0.8.1_0.8.1-1_arm64.deb
 memory.json
 faces.json
 
+# JARVIS's conversation memory (brain.py) and any copies of it
+jarvis_memory.db
+jarvis_memory.db-wal
+jarvis_memory.db-shm
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+jarvis_memory*
+
 # Large files: models (YuNet/SFace/YOLO, Piper voice),
 # Jetson torch wheel and cuSPARSELt/cuDNN installers
 models/

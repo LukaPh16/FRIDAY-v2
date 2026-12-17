@@ -1,16 +1,22 @@
 import re
+import time
 
-from threading import Thread
+from threading import Thread, Event
+
+import commands
 
 from arduino import Arduino
 from audio_input import (
     load_whisper,
     warmup_whisper,
+    EchoCanceller,
     Microphone,
     get_db,
     record_until_silence,
     transcribe
 )
+from barge_in import BargeIn
+from brain import get_brain, set_user_busy
 from camera import (
     start_face_detection,
     stop_face_detection,
@@ -19,7 +25,16 @@ from camera import (
     vision_pause_event
 )
 from commands import route_command
-from config import NAME, CALLNAME, MIN_VOLUME, STREAM_ENABLED, WAKEWORD
+from config import (
+    NAME,
+    CALLNAME,
+    MIN_VOLUME,
+    STREAM_ENABLED,
+    WAKEWORD,
+    BARGE_IN_ENABLED,
+    BARGE_IN_ECHO_CANCEL,
+    BARGE_IN_REQUIRE_WAKEWORD
+)
 from intent import (
     split_wakeword,
     is_goodbye,
@@ -56,6 +71,9 @@ class Resources:
         self.tts = None
         self.camera_thread = None
         self.object_thread = None
+        self.brain = None
+        self.echo_cancel = None
+        self.barge = None
 
 
 def start_up(res):
@@ -70,8 +88,19 @@ def start_up(res):
 
     res.arduino = Arduino()
 
+    # Conversation memory: opens the database and starts its
+    # background worker (see brain.py).
+    res.brain = get_brain()
+
+    if BARGE_IN_ENABLED and BARGE_IN_ECHO_CANCEL:
+
+        echo_cancel = EchoCanceller()
+
+        if echo_cancel.start():
+            res.echo_cancel = echo_cancel
+
     # Keeps looking for the microphone if it isn't there (yet).
-    res.mic = Microphone()
+    res.mic = Microphone(echo_cancel=res.echo_cancel)
     res.mic.start()
 
     print(f"[{NAME}] Listening...")
@@ -107,6 +136,26 @@ def start_up(res):
         )
 
         res.object_thread.start()
+
+    # Listens while JARVIS speaks, so it can be interrupted.
+    res.barge = BargeIn(res.mic, lambda audio: transcribe(res.model, audio))
+
+    # Measures how loud JARVIS's own voice is in the mic.
+    res.barge.calibrate(res.tts, f"All systems online, {CALLNAME}.")
+
+
+def current_person():
+    """The recognized person if exactly one face is visible, else None."""
+
+    try:
+        results = get_face_results()
+    except Exception:
+        return None
+
+    if len(results) == 1 and results[0].get("recognized"):
+        return results[0]["name"]
+
+    return None
 
 
 def cleanup(res):
@@ -179,6 +228,16 @@ def cleanup(res):
         except Exception as e:
             print(f"[{NAME}] Microphone cleanup error:", e)
 
+    if res.echo_cancel is not None:
+        res.echo_cancel.stop()
+
+    # Finish writing the memory database.
+    if res.brain is not None:
+        try:
+            res.brain.close()
+        except Exception as e:
+            print(f"[{NAME}] Memory cleanup error:", e)
+
     # 5. Turn off and close Arduino communication.
     if res.arduino is not None:
         try:
@@ -213,7 +272,7 @@ def clean_typed(text):
     return re.sub(r"[.!?,]+(?=\s|$)", "", text.lower()).strip()
 
 
-def main(model, arduino, mic, tts):
+def main(model, arduino, mic, tts, barge=None):
 
     mode = "WAKE"
     waiting_for_command = False
@@ -221,18 +280,167 @@ def main(model, arduino, mic, tts):
     # Voice-controlled face registration
     pending_face_name = False
 
+    # What the user said while interrupting JARVIS: the next command.
+    pending_voice = None
+
+    typed = False
+    request_started = time.monotonic()
+
+    if barge is None:
+        barge = BargeIn(mic, lambda audio: transcribe(model, audio))
+
+    def after_speaking(result):
+        """Handle an interruption while JARVIS was speaking."""
+
+        nonlocal pending_voice, mode, waiting_for_command
+
+        if result.command:
+            # Handled as the next command, without the wake word.
+            pending_voice = result.command
+
+        elif result.stopped:
+
+            if is_quiet_command(result.heard or ""):
+                mode = "WAKE"
+                waiting_for_command = False
+
+            print(f"[{NAME}] Stopped talking.")
+
+    def talk(text):
+        """Speak text; the user can talk over it. Returns the Result."""
+
+        arduino.set_mode("TALK")
+
+        job = tts.say(text)
+
+        result = barge.watch(
+            job,
+            on_listen=lambda: arduino.set_mode("LISTEN"),
+            should_stop_recording=ui.has_text
+        )
+
+        after_speaking(result)
+
+        return result
+
+    def answer_with_llm(user_input):
+        """
+        Stream qwen's reply into the speaker sentence by sentence.
+        Returns (reply, result); reply is everything generated.
+        """
+
+        arduino.set_mode("THINK")
+
+        job = tts.start_speech()
+        stop_llm = Event()
+        out = {}
+
+        def produce():
+
+            try:
+                out["reply"] = ask_ai(
+                    user_input,
+                    on_sentence=job.add,
+                    should_stop=stop_llm.is_set
+                )
+
+            except Exception as e:
+                print(f"[{NAME}] LLM error: {e}")
+                out["reply"] = (
+                    f"I'm sorry, {CALLNAME}, my language model "
+                    "isn't responding."
+                )
+                job.add(out["reply"])
+
+            finally:
+                job.close()
+
+        thread = Thread(target=produce, daemon=True)
+        thread.start()
+
+        result = barge.watch(
+            job,
+            abort_llm=stop_llm.set,
+            on_first_audio=lambda: arduino.set_mode("TALK"),
+            on_listen=lambda: arduino.set_mode("LISTEN"),
+            should_stop_recording=ui.has_text
+        )
+
+        thread.join(timeout=10)
+
+        reply = out.get("reply", "")
+
+        if job.first_audio is not None:
+            heard = job.first_audio + job.audible_delay() - request_started
+            print(
+                f"[{NAME}] Reply timing: first sentence heard after "
+                f"~{heard:.2f} s, finished after "
+                f"{time.monotonic() - request_started:.2f} s."
+            )
+
+        if result.interrupted:
+            print(f"{NAME}: {reply}")
+            print(f"[{NAME}] (interrupted; heard: {result.spoken!r})")
+        else:
+            print(f"{NAME}: {reply}")
+
+        after_speaking(result)
+
+        return reply, result
+
+    def remember_exchange(user_text, reply, result=None):
+
+        interrupted = result is not None and result.interrupted
+
+        add_to_history(
+            user_text,
+            result.spoken if interrupted else reply,
+            source="text" if typed else "voice",
+            interrupted=interrupted,
+            person=current_person()
+        )
+
     arduino.set_mode("SLEEP")
 
     print(f"[{NAME}] Main system started.")
 
     while True:
 
+        # Background memory work may run while nobody is talking.
+        if pending_voice is None:
+            set_user_busy(False)
+
         # Typed text goes first and never needs the wake word.
-        typed_text = ui.get_text()
+        typed_text = ui.get_text() if pending_voice is None else None
 
         typed = typed_text is not None
 
-        if typed:
+        barged = pending_voice is not None
+
+        if barged:
+
+            set_user_busy(True)
+
+            request_started = time.monotonic()
+
+            arduino.set_mode("THINK")
+
+            raw_input = pending_voice
+            pending_voice = None
+
+            user_input = clean_voice(raw_input)
+
+            print("[You]:", raw_input)
+
+            # JARVIS was talking to the user, so no wake word needed.
+            if not BARGE_IN_REQUIRE_WAKEWORD:
+                waiting_for_command = True
+
+        elif typed:
+
+            set_user_busy(True)
+
+            request_started = time.monotonic()
 
             arduino.set_mode("THINK")
 
@@ -260,6 +468,9 @@ def main(model, arduino, mic, tts):
 
             arduino.set_mode("LISTEN")
 
+            # Background memory work stops so Ollama is free.
+            set_user_busy(True)
+
             print(f"[{NAME}] Speaking detected...")
 
             # Typing something stops the recording, so noise in the
@@ -277,6 +488,8 @@ def main(model, arduino, mic, tts):
             arduino.set_mode("THINK")
 
             print(f"[{NAME}] Processing...")
+
+            request_started = time.monotonic()
 
             raw_input = transcribe(model, audio_data)
 
@@ -327,9 +540,7 @@ def main(model, arduino, mic, tts):
 
                 print(f"{NAME}: {reply}")
 
-                arduino.set_mode("TALK")
-
-                tts.speak(reply)
+                remember_exchange(user_input, reply, talk(reply))
 
                 go_idle(arduino, mode)
 
@@ -359,9 +570,7 @@ def main(model, arduino, mic, tts):
 
                 print(f"{NAME}: {reply}")
 
-                arduino.set_mode("TALK")
-
-                tts.speak(reply)
+                talk(reply)
 
                 # Keep waiting for a name.
                 go_idle(arduino, mode)
@@ -402,9 +611,7 @@ def main(model, arduino, mic, tts):
 
             print(f"{NAME}: {reply}")
 
-            arduino.set_mode("TALK")
-
-            tts.speak(reply)
+            remember_exchange(raw_input, reply, talk(reply))
 
             go_idle(arduino, mode)
 
@@ -421,11 +628,9 @@ def main(model, arduino, mic, tts):
                 f"{CALLNAME}."
             )
 
-            arduino.set_mode("TALK")
+            reply = f"Quiet mode enabled, {CALLNAME}."
 
-            tts.speak(
-                f"Quiet mode enabled, {CALLNAME}."
-            )
+            remember_exchange(user_input, reply, talk(reply))
 
             arduino.set_mode("SLEEP")
 
@@ -440,12 +645,9 @@ def main(model, arduino, mic, tts):
                 f"{CALLNAME}."
             )
 
-            arduino.set_mode("TALK")
+            reply = f"Always listening mode enabled, {CALLNAME}."
 
-            tts.speak(
-                f"Always listening mode enabled, "
-                f"{CALLNAME}."
-            )
+            remember_exchange(user_input, reply, talk(reply))
 
             arduino.set_mode("IDLE")
 
@@ -471,11 +673,7 @@ def main(model, arduino, mic, tts):
 
                     print(f"[{NAME}]: Yes, {CALLNAME}?")
 
-                    arduino.set_mode("TALK")
-
-                    tts.speak(
-                        f"Yes, {CALLNAME}?"
-                    )
+                    talk(f"Yes, {CALLNAME}?")
 
                     arduino.set_mode("LISTEN")
 
@@ -513,6 +711,8 @@ def main(model, arduino, mic, tts):
 
             print(f"{NAME}: {reply}")
 
+            remember_exchange(user_input, reply)
+
             arduino.set_mode("TALK")
 
             # Wait for the goodbye message to finish playing.
@@ -526,19 +726,21 @@ def main(model, arduino, mic, tts):
 
         reply, pending_face_name = route_command(user_input)
 
+        # Forgetting isn't stored, or it would be remembered again.
+        private = commands.skip_memory
+
         if reply is None:
 
-            arduino.set_mode("THINK")
+            reply, result = answer_with_llm(user_input)
 
-            reply = ask_ai(user_input)
+        else:
 
-        add_to_history(user_input, reply)
+            print(f"{NAME}: {reply}")
 
-        print(f"{NAME}: {reply}")
+            result = talk(reply)
 
-        arduino.set_mode("TALK")
-
-        tts.speak(reply)
+        if not private:
+            remember_exchange(user_input, reply, result)
 
         go_idle(arduino, mode)
 
@@ -554,7 +756,7 @@ if __name__ == "__main__":
 
         start_up(res)
 
-        main(res.model, res.arduino, res.mic, res.tts)
+        main(res.model, res.arduino, res.mic, res.tts, res.barge)
 
     except KeyboardInterrupt:
         print(f"\n[{NAME}] Interrupted by user.")

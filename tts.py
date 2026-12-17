@@ -2,7 +2,7 @@ import os
 import time
 
 from collections import deque
-from queue import Queue
+from queue import Empty, Queue
 from threading import Thread, Event, Lock
 
 import numpy as np
@@ -32,6 +32,20 @@ BLUETOOTH_DELAY = 0.15
 OUTPUT_STALLED = 2.0
 
 
+class Mark:
+    """
+    Placed between audio in the queue: the callback runs (with the
+    time) when playback reaches it, e.g. when a sentence starts or
+    ends. Must be quick, it runs on the audio thread.
+    """
+
+    __slots__ = ("callback",)
+
+    def __init__(self, callback):
+
+        self.callback = callback
+
+
 class AudioPlayer:
     """
     One output stream that stays open for JARVIS's whole run and
@@ -59,6 +73,9 @@ class AudioPlayer:
         # True while a reply is being played; used to count gaps.
         self.active = False
         self.gaps = 0
+
+        # While paused, silence is played and the queue is kept.
+        self.paused = False
 
     def start(self):
 
@@ -93,7 +110,6 @@ class AudioPlayer:
 
         with self.lock:
             self.items.append(audio)
-            self.active = True
 
     def end(self):
         """
@@ -108,6 +124,17 @@ class AudioPlayer:
 
         return marker
 
+    def pause(self):
+        """Stop sending audio to the sound card, but keep it."""
+
+        with self.lock:
+            self.paused = True
+
+    def resume(self):
+
+        with self.lock:
+            self.paused = False
+
     def clear(self):
         """Drop everything queued (used when speech is interrupted)."""
 
@@ -120,6 +147,7 @@ class AudioPlayer:
             self.items.clear()
             self.offset = 0
             self.active = False
+            self.paused = False
 
     def take_gaps(self):
 
@@ -138,6 +166,10 @@ class AudioPlayer:
 
         with self.lock:
 
+            if self.paused:
+                outdata[:] = 0
+                return
+
             while filled < frames and self.items:
 
                 item = self.items[0]
@@ -147,6 +179,11 @@ class AudioPlayer:
                     self.items.popleft()
                     self.active = False
                     item.set()
+                    continue
+
+                if isinstance(item, Mark):
+                    self.items.popleft()
+                    item.callback(time.monotonic())
                     continue
 
                 n = min(frames - filled, len(item) - self.offset)
@@ -281,6 +318,136 @@ def load_voice():
     return voice
 
 
+class SpeechJob:
+    """
+    One reply being spoken. Sentences can be added while earlier ones
+    are already playing (streamed from the LLM). Keeps track of when
+    each sentence started and finished playing, so an interrupted
+    reply can be stored with only the part that was heard.
+    """
+
+    def __init__(self, engine):
+
+        self.engine = engine
+        self.texts = Queue()
+        self.sentences = []
+        self.started = {}
+        self.finished = {}
+        self.done = Event()
+        self.cancelled = Event()
+        self.closed = False
+
+        # When the user interrupted, or None.
+        self.interrupted_at = None
+
+    # Used by whoever produces the reply
+
+    def add(self, text):
+
+        text = (text or "").strip()
+
+        if not text or self.closed or self.cancelled.is_set():
+            return
+
+        self.sentences.append(text)
+        self.texts.put((len(self.sentences) - 1, text))
+
+    def close(self):
+        """No more sentences will come."""
+
+        if not self.closed:
+            self.closed = True
+            self.texts.put(None)
+
+    # Used while it plays
+
+    def pause(self):
+
+        self.engine.player.pause()
+
+    def resume(self):
+
+        self.engine.player.resume()
+
+    def cancel(self):
+        """Stop for good and drop what hasn't played yet."""
+
+        if self.interrupted_at is None:
+            self.interrupted_at = time.monotonic()
+
+        self.cancelled.set()
+        self.engine.player.clear()
+        self.close()
+
+    def wait(self, timeout=None):
+
+        return self.done.wait(timeout)
+
+    @property
+    def first_audio(self):
+        """When the first sentence started playing, or None."""
+
+        return self.started.get(0)
+
+    def audible_delay(self):
+        """Seconds from handing audio to the sound card to hearing it."""
+
+        return self.engine.audible_delay()
+
+    def spoken_sentences(self, at=None):
+        """The sentences that finished playing (before time at)."""
+
+        at = time.monotonic() if at is None else at
+        delay = self.audible_delay()
+
+        spoken = []
+
+        for index, text in enumerate(self.sentences):
+
+            end = self.finished.get(index)
+
+            if end is None or end + delay > at:
+                break
+
+            spoken.append(text)
+
+        return spoken
+
+    def spoken_text(self, at=None):
+
+        return " ".join(self.spoken_sentences(at))
+
+    def recent_sentences(self, now=None):
+        """
+        What may be coming out of the speaker around now: the sentence
+        playing, the one before and the one after it (for echo checks).
+        """
+
+        now = time.monotonic() if now is None else now
+
+        playing = [i for i, start in self.started.items() if start <= now]
+
+        if not playing:
+            return self.sentences[:1]
+
+        last = max(playing)
+
+        return self.sentences[max(0, last - 1):last + 2]
+
+    def sentence_starting(self, now, ignore):
+        """
+        True during the first ignore seconds after a sentence became
+        audible (the Bluetooth speaker's start-up burst).
+        """
+
+        delay = self.audible_delay()
+
+        return any(
+            start + delay <= now < start + delay + ignore
+            for start in self.started.values()
+        )
+
+
 class TTSEngine:
 
     def __init__(self, voice, speaking_event=None):
@@ -305,6 +472,8 @@ class TTSEngine:
 
         self.stop_event = Event()
 
+        self.current = None
+
         self.thread = Thread(
             target=self.worker,
             daemon=True
@@ -312,49 +481,135 @@ class TTSEngine:
 
         self.thread.start()
 
+    def audible_delay(self):
+
+        stream = self.player.stream
+        latency = stream.latency if stream is not None else OUTPUT_LATENCY
+
+        return float(latency) + BLUETOOTH_DELAY
+
+    def start_speech(self):
+        """
+        A SpeechJob: add() sentences to it as they come, close() when
+        there are no more. Plays without blocking; job.wait() waits.
+        """
+
+        job = SpeechJob(self)
+
+        if not self.thread.is_alive():
+            print(f"[{NAME}] TTS worker is not running.")
+            job.done.set()
+            return job
+
+        self.queue.put(job)
+
+        return job
+
+    def say(self, text):
+        """Start speaking text without waiting. Returns the SpeechJob."""
+
+        from llm import split_sentences
+
+        job = self.start_speech()
+
+        for sentence in split_sentences(text or ""):
+            job.add(sentence)
+
+        job.close()
+
+        return job
+
     def speak(self, text):
 
         if not text:
             return
 
-        done = Event()
-
-        if not self.thread.is_alive():
-            print(f"[{NAME}] TTS worker is not running.")
-            return
-
-        self.queue.put((text, done))
+        job = self.say(text)
 
         # Wait for playback to finish, but don't hang if the
         # worker thread has died.
-        while not done.wait(timeout=0.5):
+        while not job.done.wait(timeout=0.5):
 
             if not self.thread.is_alive():
                 print(f"[{NAME}] TTS worker is not running.")
                 return
 
-    def play_stream(self, text):
+    def play_job(self, job):
 
         # Piper synthesizes one sentence at a time. Each sentence is
         # played as soon as it's ready while the next one is being
-        # synthesized, so long replies start right away.
+        # synthesized (or generated by the LLM), so long replies
+        # start right away.
         player = self.player
-
-        player.start()
-        player.take_gaps()
+        speaking = False
 
         try:
 
-            for chunk in self.voice.synthesize(text):
+            while True:
 
-                if self.stop_event.is_set():
-                    return
+                # The LLM may still be writing the next sentence.
+                item = None
 
-                player.add(
-                    chunk.audio_float_array
-                    .astype(np.float32)
-                    .reshape(-1)
-                )
+                while item is None:
+
+                    if self.stop_event.is_set() or job.cancelled.is_set():
+                        return
+
+                    try:
+                        item = job.texts.get(timeout=0.05)
+                    except Empty:
+                        continue
+
+                    if item is None:
+                        break
+
+                if item is None:
+                    break
+
+                index, text = item
+
+                if not speaking:
+                    speaking = True
+
+                    if self.speaking_event is not None:
+                        self.speaking_event.set()
+
+                    player.start()
+                    player.take_gaps()
+
+                if player.stalled():
+                    player.clear()
+                    raise RuntimeError("audio output stopped responding")
+
+                # Gaps only count inside a sentence: between sentences
+                # JARVIS may be waiting for the LLM, which is normal.
+                player.add(Mark(
+                    lambda t, i=index: (
+                        job.started.setdefault(i, t),
+                        setattr(player, "active", True)
+                    )
+                ))
+
+                for chunk in self.voice.synthesize(text):
+
+                    if self.stop_event.is_set() or job.cancelled.is_set():
+                        return
+
+                    player.add(
+                        chunk.audio_float_array
+                        .astype(np.float32)
+                        .reshape(-1)
+                    )
+
+                player.add(Mark(
+                    lambda t, i=index: (
+                        job.finished.setdefault(i, t),
+                        setattr(player, "active", False)
+                    )
+                ))
+
+            if not speaking:
+                return
 
             marker = player.end()
 
@@ -362,7 +617,7 @@ class TTSEngine:
             # or for an interruption.
             while not marker.wait(timeout=0.05):
 
-                if self.stop_event.is_set():
+                if self.stop_event.is_set() or job.cancelled.is_set():
                     return
 
                 if player.stalled():
@@ -372,7 +627,14 @@ class TTSEngine:
             # The sound card and Bluetooth still hold the last part,
             # so wait for it to be heard before returning (otherwise
             # the mic can pick up JARVIS's own voice).
-            time.sleep(player.stream.latency + BLUETOOTH_DELAY)
+            end = time.monotonic() + self.audible_delay()
+
+            while time.monotonic() < end:
+
+                if job.cancelled.is_set():
+                    return
+
+                time.sleep(0.02)
 
             gaps = player.take_gaps()
 
@@ -384,7 +646,7 @@ class TTSEngine:
 
         finally:
 
-            if self.stop_event.is_set():
+            if self.stop_event.is_set() or job.cancelled.is_set():
                 # Interrupted: drop what's still queued.
                 player.clear()
 
@@ -392,20 +654,18 @@ class TTSEngine:
 
         while True:
 
-            text, done = self.queue.get()
+            job = self.queue.get()
 
             try:
 
                 # Shutdown signal
-                if text is None:
+                if job is None:
                     return
 
                 self.stop_event.clear()
+                self.current = job
 
-                if self.speaking_event is not None:
-                    self.speaking_event.set()
-
-                self.play_stream(text)
+                self.play_job(job)
 
             except Exception as e:
 
@@ -416,7 +676,9 @@ class TTSEngine:
                 if self.speaking_event is not None:
                     self.speaking_event.clear()
 
-                done.set()
+                if job is not None:
+                    self.current = None
+                    job.done.set()
 
                 self.queue.task_done()
 
@@ -424,13 +686,14 @@ class TTSEngine:
 
         self.stop_event.set()
 
+        job = self.current
+
+        if job is not None:
+            job.cancel()
+
     def shutdown(self):
 
-        done = Event()
-
-        self.queue.put((None, done))
-
-        done.wait(timeout=3)
+        self.queue.put(None)
 
         self.thread.join(timeout=3)
 

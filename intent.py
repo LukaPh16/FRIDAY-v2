@@ -472,11 +472,22 @@ RECOGNIZE_VERBS = {"recognize", "recognise", "identify"}
 ANYONE_WORDS = {"anyone", "anybody", "someone", "somebody"}
 
 
+# "what do you know about me" asks what JARVIS remembers (the LLM
+# answers from memory), not who is in front of the camera.
+ABOUT_PERSON_PHRASES = [
+    "about me", "about myself", "about him", "about her", "about them",
+    "about us",
+]
+
+
 def score_who(words):
 
     text = " ".join(words)
 
     if WHO_BLOCKERS & set(words):
+        return 0
+
+    if has_phrase(text, ABOUT_PERSON_PHRASES):
         return 0
 
     # "remember who this is" is face registration.
@@ -771,3 +782,226 @@ def words_match(a, b):
         return difflib.SequenceMatcher(None, a, b).ratio() >= 0.85
 
     return False
+
+
+# ---------------------------------------------------------------------------
+# Forgetting (used by commands.py)
+# ---------------------------------------------------------------------------
+
+FORGET_VERBS = {"forget", "erase", "delete", "remove", "wipe", "clear", "unlearn", "drop"}
+
+# What the forgetting is about must be JARVIS's memory, not a file or
+# the lights: "delete the file" is no memory command.
+MEMORY_NOUNS = {
+    "memory", "memories", "remember", "know", "knew", "learned", "said",
+    "told", "mentioned", "say", "tell", "fact", "facts", "talked",
+}
+
+EVERYTHING_WORDS = {
+    "everything", "all", "anything", "every", "whole", "entire",
+    "memory", "memories",
+}
+
+# "forget everything", "wipe your memory", "delete all your memories",
+# "forget everything you know about me", "erase everything I told you"
+FORGET_ALL = re.compile(
+    r"^(?:(?:please|can you|could you|jarvis|i want you to|now|ok|okay|just)\s+)*"
+    r"(?:forget|erase|delete|wipe|clear|reset)\s+"
+    r"(?:(?:all|everything|all of)\s*)?"
+    r"(?:(?:of\s+)?(?:your|the)\s+)?"
+    r"(?:everything|all|memory|memories|whole memory|entire memory)"
+    r"(?:\s+(?:about me|you know|you know about me|you remember|i told you|"
+    r"i have told you|i ever told you|we talked about|of me|please))*$"
+)
+
+# "forget about my exam", "forget what I said about Mia",
+# "forget that my sister is coming"
+FORGET_TOPIC = re.compile(
+    r"^(?:(?:please|can you|could you|jarvis|i want you to|now|ok|okay|"
+    r"just|and|also)\s+)*"
+    r"(?:forget|unlearn)\s+"
+    r"(?:(?:about|that|what i (?:said|told you|mentioned) about|"
+    r"what i (?:said|told you)|everything about|all about|"
+    r"anything about|the fact that|you know about|you heard about)\s+)*"
+    r"(?P<topic>.+?)(?:\s+please)?$"
+)
+
+# "delete what I told you about my exam", "erase the memory of Mia"
+FORGET_WEAK = re.compile(
+    r"\b(?:erase|delete|remove|wipe|drop)\s+(?:what i (?:said|told you|"
+    r"mentioned)|(?:the |your |any |all )?(?:memory|memories|facts?)|"
+    r"everything)\s+(?:about|of|on)\s+(?P<topic>.+)$"
+)
+
+# "do not remember ... anymore", "stop remembering ..."
+FORGET_WEAK_2 = re.compile(
+    r"\b(?:do not|stop) remember(?:ing)?\s+(?:that\s+)?(?P<topic>.+?)"
+    r"(?:\s+any ?more)?$"
+)
+
+
+def ask_qwen_yes_no(question, text):
+    """qwen's yes/no to a question about text. False if unsure."""
+
+    try:
+        response = ollama.chat(
+            model=OLLAMA_MODEL,
+            messages=[
+                {"role": "system", "content": question + " Answer yes or no."},
+                {"role": "user", "content": text},
+            ],
+            options={
+                "temperature": 0,
+                "num_predict": 3,
+                "num_ctx": OLLAMA_NUM_CTX
+            },
+            think=OLLAMA_THINK,
+            keep_alive=OLLAMA_KEEP_ALIVE
+        )
+    except Exception as error:
+        print(f"[{NAME}] Intent check failed: {error}")
+        return False
+
+    return response["message"]["content"].strip().lower().startswith("yes")
+
+
+def detect_forget(text, use_llm=True):
+    """
+    Whether the user wants JARVIS to forget something.
+
+    Returns ("forget_all", None), ("forget", topic) or (None, None).
+    "forget it" and "never mind" are not memory commands, and neither
+    is "don't forget ..." or "I forgot my keys".
+    """
+
+    t = normalize(text)
+    words = t.split()
+
+    if not words or not (FORGET_VERBS | {"remember", "remembering"}) & set(words):
+        return None, None
+
+    if has_phrase(t, ["do not forget", "never forget", "i forgot", "forgot"]) and \
+            not has_phrase(t, ["do not remember"]):
+        return None, None
+
+    if FORGET_ALL.match(t):
+        return "forget_all", None
+
+    match = FORGET_TOPIC.match(t)
+
+    if match:
+        topic = match.group("topic").strip()
+
+        if topic in {"it", "about it", "that", "this", "it please"}:
+            return None, None
+
+        topic_words = set(topic.split())
+
+        if topic_words <= EVERYTHING_WORDS | {"about", "me", "you", "know", "the", "your", "of"}:
+            return "forget_all", None
+
+        return "forget", topic
+
+    for pattern in (FORGET_WEAK, FORGET_WEAK_2):
+
+        match = pattern.search(t)
+
+        if match is None:
+            continue
+
+        topic = match.group("topic").strip()
+
+        if not use_llm or ask_qwen_yes_no(
+            "Is the user asking the assistant to forget something it "
+            "remembers about them?", t
+        ):
+            return "forget", topic
+
+    return None, None
+
+
+# Answers to "Are you sure, sir?" that count as yes. Anything else
+# keeps the memory.
+CLEAR_YES = {
+    "yes", "yeah", "yep", "yes please", "yes i am sure", "i am sure",
+    "yes do it", "do it", "go ahead", "yes go ahead", "confirm",
+    "confirmed", "absolutely", "yes absolutely", "affirmative", "sure",
+    "yes sure", "i am", "yes i am", "definitely", "yes definitely",
+    "yes forget everything", "forget everything", "yes delete it",
+    "yes erase it", "yes delete everything", "yes erase everything",
+}
+
+
+def is_clear_yes(text):
+
+    words = normalize(text).split()
+
+    while words and words[0] in {"ok", "okay", "well", "um", "uh", "jarvis"}:
+        words.pop(0)
+
+    while words and words[-1] in {"sir", "jarvis", "please", "now"}:
+        words.pop()
+
+    return " ".join(words) in CLEAR_YES
+
+
+# ---------------------------------------------------------------------------
+# Stop words while JARVIS speaks (used by barge_in.py)
+# ---------------------------------------------------------------------------
+
+STOP_PHRASES = {
+    "stop", "wait", "enough", "quiet", "never mind", "nevermind", "hold on",
+    "hang on", "shush", "shh", "sh", "hush", "silence", "pause", "cancel",
+    "stop it", "stop talking", "stop there", "stop that", "that is enough",
+    "enough already", "okay stop", "ok stop", "no stop", "wait a second",
+    "wait a minute", "one second", "one moment", "hold it", "be quiet",
+    "quiet please", "shut up", "forget it", "forget about it", "skip it",
+    "got it", "i got it", "that is fine", "all right stop", "alright stop",
+    "stop stop", "wait wait", "no no", "no no no", "okay okay", "ok ok",
+    "thanks that is enough", "thank you that is enough", "never mind that",
+    "that will do", "that is all i needed",
+}
+
+STOP_WORDS = {"stop", "wait", "enough", "quiet", "shush", "hush", "shh", "silence"}
+
+STOP_FILLERS = {
+    WAKEWORD, "ok", "okay", "please", "sir", "just", "now", "alright",
+    "right", "yes", "yeah", "um", "uh", "oh", "hey", "so", "thanks",
+    "thank", "you", "all", "it", "there", "for", "a", "second", "moment",
+    "minute", "no", "talking", "speaking", "that", "is",
+}
+
+
+def is_stop_request(text):
+    """
+    True if the words only ask JARVIS to stop talking ("stop", "wait",
+    "okay, that's enough", "Jarvis, quiet please"), not a new
+    question ("wait, what was the first one?").
+    """
+
+    words = [w for w in normalize(text).split() if w not in {WAKEWORD}]
+
+    if not words:
+        return False
+
+    if " ".join(words) in STOP_PHRASES:
+        return True
+
+    # Strip polite words from both ends: "okay stop please sir".
+    core = list(words)
+
+    while core and core[0] in STOP_FILLERS - STOP_WORDS:
+        core.pop(0)
+
+    while core and core[-1] in STOP_FILLERS - STOP_WORDS:
+        core.pop()
+
+    if " ".join(core) in STOP_PHRASES:
+        return True
+
+    # Short, has a stop word, and nothing else that means something.
+    return (
+        len(words) <= 5
+        and bool(STOP_WORDS & set(words))
+        and all(w in STOP_FILLERS | STOP_WORDS for w in words)
+    )

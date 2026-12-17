@@ -136,6 +136,16 @@ def remember_fact(text):
 
     save_memory(memory)
 
+    # Also into JARVIS's long-term memory (brain.py), where it is
+    # found by meaning and updated like any other fact.
+    try:
+        from brain import get_brain, fact_sentence
+
+        get_brain().add_fact(fact_sentence(describe_fact(key, value)), "other")
+
+    except Exception as e:
+        print(f"[JARVIS] Memory: could not store the fact: {e}")
+
     return f"Okay {CALLNAME}, I'll remember that {describe_fact(key, value)}."
 
 
@@ -227,12 +237,9 @@ def recall_fact(text):
 
         return f"{fact[0].upper()}{fact[1:]}, {CALLNAME}."
 
-    # "do you remember my birthday" with nothing saved: say so,
-    # rather than letting the LLM make something up. Questions about
-    # people ("do you remember me") are handled by face recognition.
-    if explicit and not re.search(r"\b(?:me|him|her|them|person|face|guy|man|woman)$", question):
-        return f"I don't have that information, {CALLNAME}."
-
+    # No saved key: the LLM answers from JARVIS's long-term memory
+    # (brain.py), which also has facts learned without "remember",
+    # and says so honestly when it doesn't know.
     return None
 
 

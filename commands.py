@@ -2,7 +2,7 @@ import datetime
 
 from camera import get_face_count, get_face_results, is_camera_ready
 from config import NAME, CALLNAME
-from intent import detect_intent
+from intent import detect_intent, detect_forget, is_clear_yes
 from memory import remember_fact, recall_fact
 from objects import describe_scene
 
@@ -127,6 +127,85 @@ def recognize_current_people():
     return reply
 
 
+# True after "forget everything" until the answer to "Are you sure?".
+pending_forget_all = False
+
+
+# Set when the last command was about forgetting: that exchange is
+# not stored, or what was just forgotten would be in memory again.
+skip_memory = False
+
+
+def forget_topic(topic):
+
+    from brain import get_brain, spoken_fact
+
+    forgotten = get_brain().forget(topic)
+
+    if not forgotten:
+        return (
+            f"I don't have anything stored about {topic}, {CALLNAME}."
+        )
+
+    print(f"[{NAME}] Forgot: " + " | ".join(forgotten))
+
+    said = [spoken_fact(fact) for fact in forgotten]
+
+    if len(said) == 1:
+        return f"Done, {CALLNAME}. I've forgotten that {said[0]}."
+
+    if len(said) == 2:
+        return (
+            f"Done, {CALLNAME}. I've forgotten that {said[0]}, "
+            f"and that {said[1]}."
+        )
+
+    return (
+        f"Done, {CALLNAME}. I've forgotten {len(said)} things, "
+        f"including that {said[0]}."
+    )
+
+
+def handle_forget_confirmation(user_input):
+    """
+    The answer to "Are you sure, sir?". Only a clear yes deletes the
+    memory. Returns a reply, or None if this was something else (then
+    the memory is kept and it's handled as a normal command).
+    """
+
+    global pending_forget_all
+
+    pending_forget_all = False
+
+    if is_clear_yes(user_input):
+
+        from brain import get_brain
+
+        if get_brain().forget_everything():
+            return (
+                f"Done, {CALLNAME}. I've forgotten everything we talked "
+                "about and everything I learned about you."
+            )
+
+        return f"I couldn't erase my memory, {CALLNAME}."
+
+    words = user_input.split()
+
+    if len(words) <= 4 or is_cancel_answer(user_input):
+        return f"Very well, {CALLNAME}. I'll keep my memory."
+
+    print(f"[{NAME}] Not a yes: memory kept.")
+
+    return None
+
+
+def is_cancel_answer(text):
+
+    return bool(set(text.lower().split()) & {
+        "no", "nope", "cancel", "dont", "don't", "not", "keep", "wait",
+    })
+
+
 def route_command(user_input):
     """
     Work out what the user means and run the matching built-in command.
@@ -142,6 +221,39 @@ def route_command(user_input):
     caller should fall back to the LLM. wants_face_name is True
     when the next utterance should be used as a face name.
     """
+
+    global pending_forget_all, skip_memory
+
+    skip_memory = False
+
+    if pending_forget_all:
+
+        skip_memory = True
+
+        reply = handle_forget_confirmation(user_input)
+
+        if reply is not None:
+            return reply, False
+
+        skip_memory = False
+
+    # "forget about my exam", "forget everything"
+    forget, topic = detect_forget(user_input)
+
+    if forget is not None:
+        skip_memory = True
+
+    if forget == "forget_all":
+
+        pending_forget_all = True
+
+        return (
+            f"Are you sure, {CALLNAME}? That erases everything I remember "
+            "about you and our conversations."
+        ), False
+
+    if forget == "forget":
+        return forget_topic(topic), False
 
     # Facts first, so "remember that my car is red" and "what is
     # my wifi password" never reach the camera code or qwen.

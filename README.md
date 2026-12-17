@@ -12,7 +12,8 @@ Still a work in progress, so expect things to change.
 - Talks back with Piper, using the Jarvis voice ([jgkawell/jarvis](https://huggingface.co/jgkawell/jarvis) on Hugging Face)
 - Learns faces by voice and recognizes people later
 - Describes what it sees with YOLO11n, e.g. "I see Luka, a laptop and two cups, sir."
-- Remembers simple facts you tell it
+- Remembers your conversations and what you tell it about yourself, across restarts (see [Memory](#memory))
+- Can be interrupted: just start talking while it speaks (see [Interrupting JARVIS](#interrupting-jarvis))
 - Tells the time and date
 - Sends its current state (SLEEP, LISTEN, THINK, TALK, IDLE, OFF) to an Arduino over serial
 
@@ -37,6 +38,8 @@ You don't have to use exact wording. The examples below are just examples, and o
 | what's the time / what's today's date / what day is it / what year is it | time and date |
 | remember my favorite color is red / my keys are in the drawer, remember that | saves a fact |
 | what's my favorite color / where are my keys / recall my favorite color | says the saved fact |
+| forget about my exam / forget what I said about Mia | forgets those facts and says what it forgot |
+| forget everything / wipe your memory | asks "Are you sure, sir?" first; only a clear yes erases its memory |
 | remember this face / learn this person / meet my friend | asks for a name ("his name is John" works) and saves the face. "cancel" or "never mind" to stop |
 | who is this / do you know who that is / do you recognize me | says who it sees |
 | how many people do you see / how many people are here | counts faces |
@@ -45,7 +48,7 @@ You don't have to use exact wording. The examples below are just examples, and o
 
 Only "always listen" and "be quiet" work without the wake word in wake word mode. The other mode phrases need "Jarvis" first, so background talk doesn't switch modes.
 
-Anything else goes to the LLM. It sees the last few exchanges and your saved facts, so follow-up questions work ("who wrote Harry Potter?" then "when was she born?").
+Anything else goes to the LLM. It sees the recent conversation, a summary of what came before, and what it remembers about you, so follow-up questions work ("who wrote Harry Potter?" then "when was she born?"), and so do questions like "what do you know about me" or "what did we talk about yesterday".
 
 ## Setup
 
@@ -77,7 +80,10 @@ Install Ollama and pull the model:
 
 ```
 ollama pull qwen2.5:0.5b
+ollama pull all-minilm
 ```
+
+`all-minilm` is a small embedding model (~46 MB on disk, ~27 MB in memory) that JARVIS's memory uses to find what's relevant. If it's missing, JARVIS tries to download it itself and matches by keywords until then.
 
 The model files aren't in the repo, so you need to download them and put them here:
 
@@ -123,7 +129,7 @@ Then run:
 venv/bin/python main.py
 ```
 
-Ctrl+C or "goodbye" to stop. memory.json and faces.json get created on their own.
+Ctrl+C or "goodbye" to stop. memory.json, faces.json and jarvis_memory.db get created on their own.
 
 Settings like the assistant's name, the wake word, what it calls you, mic name and sensitivity, and the Arduino port are all in config.py.
 
@@ -186,6 +192,53 @@ To have it running all the time, start it when you log in:
 - macOS: create `jarvis-view.command` containing `python3 /path/to/open_camera_view.py`, make it executable (`chmod +x jarvis-view.command`), and add it in System Settings > General > Login Items.
 - Linux: add `python3 /path/to/open_camera_view.py` to your desktop's Startup Applications.
 
+## Memory
+
+JARVIS remembers on its own; there are no commands to learn. It keeps:
+
+- every exchange, spoken or typed, including the answers of built-in commands
+- facts about you, picked out of what you say: "I'm building a drone called Atlas", "my cousin's name is Mia", "I have an exam on Friday". When something changes ("my exam moved to Monday") the old fact is updated, not duplicated. Questions and small talk aren't stored as facts.
+- a short summary of each conversation
+
+All of it survives restarts. After a break of more than 3 hours (`NEW_CONVERSATION_AFTER`) it starts a new conversation, but still knows what you talked about before and when. With each message it looks up the facts and earlier conversations that are relevant, and uses them when they fit ("how's the Atlas drone going?" works days later). If it doesn't remember something it says so instead of making it up.
+
+The work of learning facts and writing summaries happens in the background after the reply has been spoken, and stops as soon as you talk again, so it never makes JARVIS slower.
+
+Ask about it in your own words: "what do you know about me?", "what did we talk about yesterday?", "what was the project I mentioned?". To forget something: "forget about my exam", "forget what I said about Mia". JARVIS says what it forgot. "Forget everything" asks "Are you sure, sir?" first, and only a clear yes erases its memory.
+
+If exactly one known face is in front of the camera, facts are stored with that person's name. Otherwise they're about you; set `OWNER_NAME` in config.py to use your name instead of "the user".
+
+Where it's stored: `jarvis_memory.db` (SQLite) next to memory.json, readable only by your user. It's in .gitignore together with memory.json and faces.json and all `*.db` files, so it never goes to GitHub. Facts saved with "remember ..." still go to memory.json as before and are copied into the database once.
+
+```
+python3 brain.py --stats    # how many exchanges, facts and summaries, and the newest facts
+python3 brain.py --reset    # deletes all of JARVIS's memory after you type YES
+```
+
+`--reset` deletes jarvis_memory.db (and its -wal/-shm files) only; memory.json and faces.json are left alone. Stop JARVIS first.
+
+Settings in config.py: `CONTEXT_TURNS` (exchanges kept word for word, 6), `FACTS_TOP_K` and `SUMMARIES_TOP_K` (memories added per message), `EMBED_MODEL`, and the similarity thresholds. `MEMORY_DEBUG = True` prints how long each lookup takes.
+
+### Reply length
+
+Replies are as long as they need to be: one short sentence for simple things, up to four when explaining something or talking about what it remembers. The reply is streamed from Ollama and JARVIS starts speaking as soon as the first sentence is complete, so longer replies don't make it slower to answer. The log shows how long the first sentence and the whole reply took. Upper limits in config.py: `LLM_MAX_SENTENCES = 4` and `LLM_MAX_TOKENS = 120`.
+
+## Interrupting JARVIS
+
+Just start talking while JARVIS speaks. It pauses, checks within about a second that it was you and not its own voice coming back from the speaker, then stops and handles what you said as the next command, without the wake word. Saying only "stop", "wait", "enough", "quiet" or "never mind" makes it go quiet without answering. If it was only its own echo, it carries on where it paused. This works for LLM answers, built-in replies and "Yes, sir?", but not while the mic is switched off. An interrupted reply is remembered with only the part you actually heard.
+
+At startup JARVIS says "All systems online, sir." and measures how loud its own voice is in the mic; the log shows the measured level and the trigger level. If the mic isn't on yet, it measures during the first reply instead.
+
+If it interrupts itself, or doesn't react when you talk over it, tune these in config.py:
+
+- `BARGE_IN_MARGIN_DB` (6): how much louder than its own voice you must be. Higher if it interrupts itself, lower if it doesn't react.
+- `BARGE_IN_DB` (None): a fixed trigger level in dB instead of calibrating. The log's mic level row uses the same scale.
+- `BARGE_IN_MIN_MS` (250): how long you must be loud; coughs and clicks are shorter.
+- `BARGE_IN_IGNORE_START_MS` (200): ignored when each sentence starts playing (the Bluetooth speaker's start-up noise).
+- `BARGE_IN_REQUIRE_WAKEWORD` (False): require "Jarvis" when interrupting.
+- `BARGE_IN_ENABLED` (True): False turns it off; JARVIS then doesn't listen while it speaks.
+- `BARGE_IN_ECHO_CANCEL` (False): loads PulseAudio's echo canceller (`module-echo-cancel`, WebRTC) while JARVIS runs and unloads it when it stops; nothing is changed permanently. The mic is then recorded through PulseAudio (`parecord`) instead of straight from ALSA, and the Bluetooth speaker must be connected before JARVIS starts. Levels can differ from the normal ALSA path (PulseAudio's input volume for the mic applies), so check `MIN_VOLUME` and `SILENCE_THRESHOLD` if you turn it on. It hasn't been tested with the speaker yet.
+
 ## Files
 
 - main.py: startup, the main loop and cleanup
@@ -196,7 +249,9 @@ To have it running all the time, start it when you log in:
 - shutdown.py: makes Ctrl+C work even when something hangs
 - llm.py: Ollama
 - commands.py: the built-in commands
-- memory.py: remember / recall
+- memory.py: remember / recall (memory.json)
+- brain.py: conversation memory (jarvis_memory.db), `--stats` and `--reset`
+- barge_in.py: interrupting JARVIS while it speaks
 - camera.py: webcam and face recognition
 - objects.py: YOLO object detection
 - stream.py: live camera view in the browser
@@ -205,14 +260,14 @@ To have it running all the time, start it when you log in:
 - test_describe_scene.py: test for the "what do you see" sentences, no hardware needed
 - test_stream.py: test for the live camera view, no camera needed
 - test_recovery.py: test for losing USB devices, typing and Ctrl+C, no hardware needed
+- test_brain.py: test for the memory and reply streaming, no Ollama needed (uses a database in /tmp)
+- test_barge_in.py: test for interrupting JARVIS, with fake mic levels and transcriptions
 - system/: service that restarts a crashed USB controller, and its installer
 - camera_index_check.py: lists the cameras' permanent /dev/v4l/by-id names and which camera index works
 - drop_caches.sh: frees up RAM on the Jetson
 
 ## To do
 
-- Conversation memory for the LLM
-- Longer replies (they get cut off right now)
 - More flexible wake word, like "Hey Jarvis"
 - Better name handling when saving faces
 - requirements.txt

@@ -66,12 +66,30 @@ def child(mode):
             if mode == "cleanup hangs":
                 freeze()
 
+    class FakeJob:
+        first_audio = None
+
+        def __init__(self):
+            self.done = threading.Event()
+            self.done.set()
+
+        def wait(self, timeout=None):
+            return True
+
+        add = close = cancel = pause = resume = lambda self, *_: None
+
     class FakeTTS:
         def __init__(self, *_, **__):
             pass
 
         def speak(self, text):
             pass
+
+        def say(self, text):
+            return FakeJob()
+
+        def start_speech(self):
+            return FakeJob()
 
         stop_playback = shutdown = lambda self: None
 
@@ -112,6 +130,8 @@ class Jarvis:
         if pid == 0:
             os.environ["TERM"] = "xterm"
             os.environ["MIC_DIR"] = directory
+            # Never the real memory database.
+            os.environ["JARVIS_MEMORY_DB"] = directory + "/memory.db"
             os.environ["PATH"] = directory + ":" + os.environ["PATH"]
             os.execv(sys.executable, [sys.executable, __file__, mode])
 

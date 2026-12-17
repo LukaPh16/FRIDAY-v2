@@ -90,6 +90,104 @@ def find_mic():
     return None
 
 
+class EchoCanceller:
+    """
+    PulseAudio's echo canceller (module-echo-cancel, WebRTC) between
+    the mic and the speaker, for BARGE_IN_ECHO_CANCEL. It is loaded
+    while JARVIS runs and unloaded when it stops, so nothing changes
+    for good. While it's loaded the mic is recorded from its output
+    source through PulseAudio, and JARVIS plays through its sink
+    (PULSE_SINK), so it knows what to remove.
+    """
+
+    SOURCE = "jarvis_ec_source"
+    SINK = "jarvis_ec_sink"
+
+    def __init__(self):
+
+        self.module = None
+
+    @staticmethod
+    def _pactl(*args):
+
+        return subprocess.run(
+            ["pactl", *args], capture_output=True, text=True, timeout=10,
+            env={**os.environ, "LC_ALL": "C"}
+        )
+
+    def mic_source(self):
+        """PulseAudio's name for MIC_NAME's input, or None."""
+
+        want = MIC_NAME.split(":")[0].strip().lower().replace(" ", "_")
+
+        for line in self._pactl("list", "short", "sources").stdout.splitlines():
+
+            parts = line.split("\t")
+
+            if len(parts) > 1 and want in parts[1].lower() and \
+                    not parts[1].endswith(".monitor"):
+                return parts[1]
+
+        return None
+
+    def start(self):
+
+        try:
+            source = self.mic_source()
+            sink = self._pactl("get-default-sink").stdout.strip()
+
+            if not source or not sink:
+                print(
+                    f"[{NAME}] Echo cancelling: microphone or speaker not "
+                    "found in PulseAudio, not used."
+                )
+                return False
+
+            result = self._pactl(
+                "load-module", "module-echo-cancel", "aec_method=webrtc",
+                f"source_master={source}", f"sink_master={sink}",
+                f"source_name={self.SOURCE}", f"sink_name={self.SINK}",
+                "use_master_format=1"
+            )
+
+            if result.returncode != 0:
+                print(
+                    f"[{NAME}] Echo cancelling could not be loaded: "
+                    f"{result.stderr.strip()}"
+                )
+                return False
+
+            self.module = result.stdout.strip()
+
+        except (OSError, subprocess.SubprocessError) as e:
+            print(f"[{NAME}] Echo cancelling not available: {e}")
+            return False
+
+        # Piper's output goes through the canceller.
+        os.environ["PULSE_SINK"] = self.SINK
+
+        print(
+            f"[{NAME}] Echo cancelling on (module {self.module}: "
+            f"{source} + {sink})."
+        )
+
+        return True
+
+    def stop(self):
+
+        if self.module is None:
+            return
+
+        try:
+            self._pactl("unload-module", self.module)
+            print(f"[{NAME}] Echo cancelling unloaded.")
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+        os.environ.pop("PULSE_SINK", None)
+        self.module = None
+
+
 class Microphone:
     """
     Records with arecord in a separate process, and starts it again when
@@ -107,7 +205,10 @@ class Microphone:
     # from doing something else (e.g. speaking).
     STALE_AFTER = 0.5
 
-    def __init__(self):
+    def __init__(self, echo_cancel=None):
+
+        # EchoCanceller that is running, or None for plain arecord.
+        self.echo_cancel = echo_cancel
 
         self.connected = False
         self.process = None
@@ -165,7 +266,10 @@ class Microphone:
 
         while not self.stop_event.is_set():
 
-            device = find_mic()
+            if self.echo_cancel is not None:
+                device = "pulse:" + EchoCanceller.SOURCE
+            else:
+                device = find_mic()
 
             if device is not None and self._record(device):
                 warned = False
@@ -186,13 +290,22 @@ class Microphone:
     def _record(self, device):
         """Record until the mic is lost. Returns True if it worked."""
 
+        if device.startswith("pulse:"):
+            command = [
+                "parecord", "--raw", "--format=s16le", "--channels=1",
+                f"--rate={RATE}", f"--device={device[6:]}",
+                "--latency-msec=20"
+            ]
+        else:
+            command = [
+                "arecord", "-q", "-D", device, "-t", "raw",
+                "-f", "S16_LE", "-c", "1", "-r", str(RATE),
+                "--period-time=20000", "--buffer-time=200000"
+            ]
+
         try:
             self.process = subprocess.Popen(
-                [
-                    "arecord", "-q", "-D", device, "-t", "raw",
-                    "-f", "S16_LE", "-c", "1", "-r", str(RATE),
-                    "--period-time=20000", "--buffer-time=200000"
-                ],
+                command,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -254,15 +367,17 @@ def get_db(block):
     return 20 * np.log10(rms) if rms > 0 else -100
 
 
-def record_until_silence(mic, should_stop=None):
+def record_until_silence(mic, should_stop=None, frames=None):
     """
     Returns the recording, or None if should_stop() became true (text
     was typed, which is answered first) or the microphone was lost.
+    frames: audio already recorded (e.g. when interrupting JARVIS),
+    which the recording continues.
     """
 
     max_chunks = int(MAX_RECORD_SECONDS * RATE / CHUNK_SIZE)
 
-    frames = []
+    frames = list(frames or [])
 
     silence_count = 0
 
