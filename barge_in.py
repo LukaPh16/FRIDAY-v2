@@ -41,6 +41,7 @@ from config import (
     BARGE_IN_CALIBRATE,
     BARGE_IN_MARGIN_DB,
     BARGE_IN_DB,
+    BARGE_IN_GUESS_DB,
     BARGE_IN_MIN_MS,
     BARGE_IN_IGNORE_START_MS,
     BARGE_IN_VERIFY_SECONDS,
@@ -304,7 +305,7 @@ class BargeIn:
 
         guessed = self.threshold is None
         gate = EchoGate(
-            self.threshold if not guessed else MIN_VOLUME + BARGE_IN_MARGIN_DB
+            self.threshold if not guessed else BARGE_IN_GUESS_DB
         )
 
         preroll = deque(maxlen=int(

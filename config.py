@@ -23,8 +23,8 @@ RATE = 48000
 TARGET_RATE = 16000
 CHUNK_SIZE = 1024
 
-MIN_VOLUME = 65
-SILENCE_THRESHOLD = 60
+MIN_VOLUME = 35
+SILENCE_THRESHOLD = 30
 SILENCE_LIMIT = 20
 
 # Stop recording after this long even if it never goes quiet.
@@ -153,6 +153,11 @@ BARGE_IN_MARGIN_DB = 6
 # Fixed trigger level in dB (same scale as MIN_VOLUME) instead of
 # calibrating. None = calibrate.
 BARGE_IN_DB = None
+
+# Trigger level in dB until JARVIS's voice has been measured (only
+# used when calibration is off or failed). Kept above JARVIS's own
+# voice in the mic, so the first reply isn't cut off by its echo.
+BARGE_IN_GUESS_DB = 71
 
 # The mic must stay above the trigger level this long (ms).
 BARGE_IN_MIN_MS = 250
